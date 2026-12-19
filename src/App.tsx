@@ -23,7 +23,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   rapidApiKey: '',
   opacity: 0.96,
   hudScaleMode: 'auto',
-  hudScale: 0.85,
+  hudScale: 1.0,
   showPeak: true,
   showDivision: true,
   showBoost: true,

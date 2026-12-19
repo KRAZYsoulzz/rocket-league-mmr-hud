@@ -926,9 +926,9 @@ fn process_stats_update_state(
             cfg.active_match_guid = Some(guid_key.clone());
         }
 
-        // One-shot score-bug HUD scale auto-calibration once gameplay clock is ticking (past loading/countdown)
+        // Live score-bug HUD scale auto-calibration once gameplay is active (retried up to 4 times
+        // spaced 2s apart so loading screens never fool it; clock-box detector is immune to sky/wings)
         let should_calibrate_hud = state.time_seconds > 0
-            && state.time_seconds < 300
             && !state.is_replay
             && cfg.hud_scale_calibrated_guid.as_deref() != Some(guid_key.as_str());
         if should_calibrate_hud {
@@ -939,8 +939,8 @@ fn process_stats_update_state(
             std::thread::Builder::new()
                 .name("rl-hud-scale-cal".into())
                 .spawn(move || {
-                    for attempt in 0..3 {
-                        std::thread::sleep(Duration::from_millis(if attempt == 0 { 1500 } else { 2500 }));
+                    for attempt in 0..4 {
+                        std::thread::sleep(Duration::from_millis(if attempt == 0 { 1500 } else { 2000 }));
                         let mon = resolve_monitor(mon_idx);
                         let strip_h =
                             (((mon.height as f32) * 0.07).round().max(48.0) as i32).min(mon.height);
