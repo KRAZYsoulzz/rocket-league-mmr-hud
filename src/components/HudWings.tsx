@@ -8,6 +8,7 @@ import {
 } from '../lib/playlists';
 import type {
   AppSettings,
+  PlayerBoostState,
   PlayerLiveEntry,
   PlaylistKey,
   ScoreboardSnapshot,
@@ -19,6 +20,7 @@ interface HudWingsProps {
   inDesktop: boolean;
   settings: AppSettings;
   snapshot: ScoreboardSnapshot;
+  boostByPid: Record<string, PlayerBoostState>;
   session: SessionState;
   telemetry: SystemTelemetryStatus | null;
   activePlaylist: PlaylistKey;
@@ -31,6 +33,7 @@ export function HudWings({
   inDesktop,
   settings,
   snapshot,
+  boostByPid,
   session,
   telemetry,
   activePlaylist,
@@ -67,12 +70,6 @@ export function HudWings({
         {plat.code}
       </span>
     ) : null;
-    const peakEl =
-      settings.showPeak && ratingObj?.peakSource === 'tracker' && ratingObj?.peakRating != null ? (
-        <span className="font-mono-num text-[9.5px] text-slate-300/85 whitespace-nowrap shrink-0">
-          PK {ratingObj.peakRating}
-        </span>
-      ) : null;
     const rankEl =
       settings.showDivision && ratingObj ? (
         <span
@@ -95,29 +92,71 @@ export function HudWings({
       </span>
     );
 
+    const boostState =
+      settings.showBoost && p.primaryId ? boostByPid[p.primaryId.toLowerCase()] : undefined;
+    const boostPct = boostState ? Math.max(0, Math.min(100, boostState.boost)) : 0;
+    const boostColor = boostState?.demolished
+      ? 'text-rose-400'
+      : boostPct <= 15
+        ? 'text-rose-300'
+        : boostState?.boosting || boostPct >= 85
+          ? 'text-amber-200'
+          : 'text-amber-300/95';
+    const boostBarGrad = boostState?.demolished
+      ? 'bg-rose-500/50'
+      : boostPct <= 15
+        ? 'bg-gradient-to-r from-rose-500 to-amber-500'
+        : boostState?.boosting
+          ? 'bg-gradient-to-r from-orange-500 via-amber-300 to-yellow-100 shadow-[0_0_8px_rgba(251,191,36,0.75)]'
+          : 'bg-gradient-to-r from-orange-500 via-amber-400 to-yellow-200';
+    const boostNumEl = boostState ? (
+      <span
+        className={`font-mono-num text-[9.5px] font-bold min-w-[22px] whitespace-nowrap shrink-0 tabular-nums ${boostColor}`}
+        title={`Live boost: ${boostState.demolished ? 'Demolished' : `${boostPct}`}`}
+      >
+        {boostState.demolished ? 'KO' : boostPct}
+      </span>
+    ) : null;
+
     return (
       <div
         key={`${align}-${p.primaryId ?? p.lookupName}`}
-        className={`flex items-center gap-1.5 leading-tight ${
-          align === 'left' ? 'justify-end text-right' : 'justify-start text-left'
-        }`}
+        className="flex flex-col gap-[2px]"
       >
-        {align === 'left' ? (
-          <>
-            {platEl}
-            {nameEl}
-            {rankEl}
-            {peakEl}
-            {mmrEl}
-          </>
-        ) : (
-          <>
-            {mmrEl}
-            {peakEl}
-            {rankEl}
-            {nameEl}
-            {platEl}
-          </>
+        <div
+          className={`flex items-center gap-1.5 leading-tight ${
+            align === 'left' ? 'justify-end text-right' : 'justify-start text-left'
+          }`}
+        >
+          {align === 'left' ? (
+            <>
+              {boostNumEl}
+              {platEl}
+              {nameEl}
+              {rankEl}
+              {mmrEl}
+            </>
+          ) : (
+            <>
+              {mmrEl}
+              {rankEl}
+              {nameEl}
+              {platEl}
+              {boostNumEl}
+            </>
+          )}
+        </div>
+        {boostState && (
+          <div
+            className={`w-full h-[3px] rounded-full bg-white/12 overflow-hidden flex ${
+              align === 'left' ? 'justify-end' : 'justify-start'
+            }`}
+          >
+            <div
+              className={`h-full rounded-full transition-[width] duration-75 ease-linear ${boostBarGrad}`}
+              style={{ width: `${boostState.demolished ? 0 : boostPct}%` }}
+            />
+          </div>
         )}
       </div>
     );
@@ -203,13 +242,20 @@ export function HudWings({
             <span className="font-display text-[9.5px] font-bold uppercase tracking-[0.14em] text-slate-200">
               {playlistShort(activePlaylist)} SESSION
             </span>
-            {activeRecord.streak >= 2 && (
-              <span className="inline-flex items-center gap-0.5 text-[10px] font-mono-num text-amber-300 font-bold">
-                <Flame className="w-2.5 h-2.5" />W{activeRecord.streak}
+            {activeRecord.streak > 0 && (
+              <span
+                className="inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[9.5px] font-mono-num font-bold bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 leading-none"
+                title={`Current win streak: ${activeRecord.streak}`}
+              >
+                <Flame className="w-2.5 h-2.5 text-amber-300" />
+                W{activeRecord.streak}
               </span>
             )}
-            {activeRecord.streak <= -2 && (
-              <span className="text-[10px] font-mono-num text-rose-300 font-bold">
+            {activeRecord.streak < 0 && (
+              <span
+                className="inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[9.5px] font-mono-num font-bold bg-rose-500/20 border border-rose-400/40 text-rose-200 leading-none"
+                title={`Current loss streak: ${Math.abs(activeRecord.streak)}`}
+              >
                 L{Math.abs(activeRecord.streak)}
               </span>
             )}

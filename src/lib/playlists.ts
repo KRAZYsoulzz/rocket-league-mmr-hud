@@ -1,8 +1,10 @@
 import type {
+  PlayerBoostState,
   PlayerLiveEntry,
   PlaylistKey,
   PlaylistRating,
   ScoreboardSnapshot,
+  SessionMatchSummary,
   SessionState,
 } from './types';
 
@@ -70,6 +72,30 @@ export function formatShortTier(tierName: string, divisionName?: string, include
   return `${clean} d${num}`;
 }
 
+export function tierEmblemKey(tierName?: string | null): string {
+  const low = (tierName ?? '').trim().toLowerCase();
+  if (!low || low.includes('unranked')) return 'unranked';
+  if (low.includes('supersonic')) return 'supersonic-legend';
+
+  let base = 'unranked';
+  if (low.includes('grand champion')) base = 'grand-champion';
+  else if (low.includes('champion')) base = 'champion';
+  else if (low.includes('diamond')) base = 'diamond';
+  else if (low.includes('platinum')) base = 'platinum';
+  else if (low.includes('gold')) base = 'gold';
+  else if (low.includes('silver')) base = 'silver';
+  else if (low.includes('bronze')) base = 'bronze';
+  else return 'unranked';
+
+  if (/\b(iii|3)\b/.test(low)) return `${base}-3`;
+  if (/\b(ii|2)\b/.test(low)) return `${base}-2`;
+  return `${base}-1`;
+}
+
+export function rankEmblemSrc(tierName?: string | null): string {
+  return `/art/ranks/${tierEmblemKey(tierName)}.png`;
+}
+
 export function tierColorClass(tierName: string): string {
   const low = tierName.toLowerCase();
   if (low.includes('supersonic')) return 'text-pink-200 border-pink-300/40 bg-pink-400/15';
@@ -112,6 +138,105 @@ export function totalSessionTotals(session: SessionState): { wins: number; losse
   return { wins, losses };
 }
 
+export function sessionOverallStreak(session: SessionState): number {
+  const recent = session.recentMatches;
+  if (!recent || recent.length === 0) return 0;
+  const firstWon = recent[0].won;
+  let count = 0;
+  for (const m of recent) {
+    if (m.won !== firstWon) break;
+    count += 1;
+  }
+  return firstWon ? count : -count;
+}
+
+export interface SquadMemberSessionStats {
+  key: string;
+  name: string;
+  primaryId?: string | null;
+  platform?: string | null;
+  isLocal: boolean;
+  games: number;
+  wins: number;
+  losses: number;
+  score: number;
+  goals: number;
+  assists: number;
+  saves: number;
+  shots: number;
+  demos: number;
+  touches: number;
+}
+
+export function aggregateSquadSessionStats(
+  matches: SessionMatchSummary[] | undefined,
+  playlistFilter: PlaylistKey | 'all' = 'all',
+  localPrimaryId?: string | null,
+  localPlayerName?: string | null,
+): SquadMemberSessionStats[] {
+  if (!matches || matches.length === 0) return [];
+  const byKey = new Map<string, SquadMemberSessionStats>();
+  const localPidLow = localPrimaryId?.toLowerCase() ?? null;
+  const localNameLow = localPlayerName?.toLowerCase() ?? null;
+
+  for (const m of matches) {
+    if (playlistFilter !== 'all' && m.playlist !== playlistFilter) continue;
+    if (!m.players || m.players.length === 0) continue;
+    for (const p of m.players) {
+      if (p.team !== 'blue') continue;
+      const key = (p.primaryId || p.name).trim().toLowerCase();
+      if (!key) continue;
+      const isLocal =
+        Boolean(p.isLocal) ||
+        (localPidLow != null && p.primaryId?.toLowerCase() === localPidLow) ||
+        (localNameLow != null && p.name.toLowerCase() === localNameLow);
+      const existing = byKey.get(key);
+      if (existing) {
+        existing.games += 1;
+        if (m.won) existing.wins += 1;
+        else existing.losses += 1;
+        existing.score += p.score;
+        existing.goals += p.goals;
+        existing.assists += p.assists;
+        existing.saves += p.saves;
+        existing.shots += p.shots;
+        existing.demos += p.demos ?? 0;
+        existing.touches += p.touches ?? 0;
+        if (isLocal) existing.isLocal = true;
+      } else {
+        byKey.set(key, {
+          key,
+          name: p.name,
+          primaryId: p.primaryId ?? null,
+          platform: p.platform ?? null,
+          isLocal,
+          games: 1,
+          wins: m.won ? 1 : 0,
+          losses: m.won ? 0 : 1,
+          score: p.score,
+          goals: p.goals,
+          assists: p.assists,
+          saves: p.saves,
+          shots: p.shots,
+          demos: p.demos ?? 0,
+          touches: p.touches ?? 0,
+        });
+      }
+    }
+  }
+
+  return Array.from(byKey.values()).sort((a, b) => {
+    if (a.isLocal !== b.isLocal) return a.isLocal ? -1 : 1;
+    if (b.games !== a.games) return b.games - a.games;
+    return b.score - a.score;
+  });
+}
+
+export const DEMO_BOOST: Record<string, PlayerBoostState> = {
+  'steam|76561198025202947|0': { boost: 92, boosting: true, demolished: false },
+  'steam|76561198136644944|0': { boost: 44, boosting: false, demolished: false },
+};
+
 /** Unit test & browser-only layout fixture (never loaded in the live desktop overlay). */
 export const DEMO_SESSION: SessionState = {
   startedAtSec: Math.floor(Date.now() / 1000) - 3600,
@@ -131,6 +256,144 @@ export const DEMO_SESSION: SessionState = {
       arena: 'Mannfield (Snowy)',
       overtime: false,
       endedAtSec: Math.floor(Date.now() / 1000) - 180,
+      players: [
+        {
+          name: 'Soulzz',
+          primaryId: 'Steam|76561198025202947|0',
+          platform: 'steam',
+          team: 'blue',
+          isLocal: true,
+          score: 540,
+          goals: 2,
+          assists: 1,
+          saves: 2,
+          shots: 5,
+          demos: 1,
+          touches: 34,
+        },
+        {
+          name: 'KRAZYdako',
+          primaryId: 'Steam|76561198136644944|0',
+          platform: 'steam',
+          team: 'blue',
+          isLocal: false,
+          score: 430,
+          goals: 1,
+          assists: 2,
+          saves: 1,
+          shots: 3,
+          demos: 2,
+          touches: 29,
+        },
+        {
+          name: 'EpicOpponent',
+          primaryId: 'Epic|65d79a42dd13466f94d2bbc9ddf131cf|0',
+          platform: 'epic',
+          team: 'orange',
+          isLocal: false,
+          score: 310,
+          goals: 1,
+          assists: 0,
+          saves: 2,
+          shots: 3,
+          demos: 0,
+          touches: 24,
+        },
+        {
+          name: 'XboxRival',
+          primaryId: 'XboxOne|2535406323093615|0',
+          platform: 'xbl',
+          team: 'orange',
+          isLocal: false,
+          score: 225,
+          goals: 0,
+          assists: 1,
+          saves: 1,
+          shots: 2,
+          demos: 1,
+          touches: 19,
+        },
+      ],
+    },
+    {
+      matchGuid: 'PREVIEW-2',
+      playlist: 'ranked_2v2',
+      won: true,
+      myScore: 4,
+      oppScore: 3,
+      arena: 'DFH Stadium',
+      overtime: true,
+      endedAtSec: Math.floor(Date.now() / 1000) - 620,
+      players: [
+        {
+          name: 'Soulzz',
+          primaryId: 'Steam|76561198025202947|0',
+          platform: 'steam',
+          team: 'blue',
+          isLocal: true,
+          score: 620,
+          goals: 3,
+          assists: 0,
+          saves: 1,
+          shots: 6,
+          demos: 2,
+          touches: 41,
+        },
+        {
+          name: 'KRAZYdako',
+          primaryId: 'Steam|76561198136644944|0',
+          platform: 'steam',
+          team: 'blue',
+          isLocal: false,
+          score: 510,
+          goals: 1,
+          assists: 3,
+          saves: 3,
+          shots: 4,
+          demos: 0,
+          touches: 36,
+        },
+      ],
+    },
+    {
+      matchGuid: 'PREVIEW-3',
+      playlist: 'hoops',
+      won: true,
+      myScore: 5,
+      oppScore: 2,
+      arena: 'Dunk House',
+      overtime: false,
+      endedAtSec: Math.floor(Date.now() / 1000) - 1140,
+      players: [
+        {
+          name: 'Soulzz',
+          primaryId: 'Steam|76561198025202947|0',
+          platform: 'steam',
+          team: 'blue',
+          isLocal: true,
+          score: 480,
+          goals: 3,
+          assists: 1,
+          saves: 2,
+          shots: 5,
+          demos: 0,
+          touches: 28,
+        },
+        {
+          name: 'KRAZYdako',
+          primaryId: 'Steam|76561198136644944|0',
+          platform: 'steam',
+          team: 'blue',
+          isLocal: false,
+          score: 390,
+          goals: 2,
+          assists: 2,
+          saves: 1,
+          shots: 4,
+          demos: 1,
+          touches: 25,
+        },
+      ],
     },
   ],
 };

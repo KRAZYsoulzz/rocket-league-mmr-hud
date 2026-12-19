@@ -12,7 +12,9 @@ use crate::scoreboard::{
     crop_rgba_norm, detect_match_result, parse_ingame_scoreboard_crop, parse_right_lobby_panel,
     sample_score_box_club_colors, split_clan_tag, ParsedScoreboard, PlaylistKey, TeamSide,
 };
-use crate::session::{load_session, record_match_result_detailed, SessionState};
+use crate::session::{
+    load_session, record_match_result_detailed, MatchPlayerStats, SessionState,
+};
 use crate::stats_api::{
     inspect_stats_api_ini, is_ignored_practice_playlist, is_recordable_online_playlist,
     run_stats_api_loop, LiveMatchState, StatsApiStatus, StatsEvent,
@@ -84,6 +86,14 @@ pub struct SystemTelemetryStatus {
     pub rl_monitor_label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayerBoostTelemetry {
+    pub boost: u8,
+    pub boosting: bool,
+    pub demolished: bool,
+}
+
 struct WatcherConfig {
     mmr_api_base: Option<String>,
     rapidapi_key: Option<String>,
@@ -102,6 +112,9 @@ struct WatcherConfig {
     active_arena: String,
     active_overtime: bool,
     active_scores: (i32, i32),
+    active_player_stats: Vec<MatchPlayerStats>,
+    last_boost_emit_ms: u64,
+    last_boost_payload: HashMap<String, PlayerBoostTelemetry>,
     active_source: String,
     rl_running: bool,
     rl_monitor_label: String,
@@ -139,6 +152,9 @@ impl Default for WatcherConfig {
             active_arena: String::new(),
             active_overtime: false,
             active_scores: (0, 0),
+            active_player_stats: Vec::new(),
+            last_boost_emit_ms: 0,
+            last_boost_payload: HashMap::new(),
             active_source: "idle".into(),
             rl_running: false,
             rl_monitor_label: String::new(),
@@ -618,6 +634,7 @@ impl WatcherController {
                                             None,
                                             None,
                                             false,
+                                            Vec::new(),
                                             true,
                                         ) {
                                             let _ = app.emit("rl:session-update", sess.clone());
@@ -706,14 +723,17 @@ fn handle_stats_event(
                 cfg.active_match_guid = None;
                 cfg.last_lobby_sig.clear();
                 cfg.current_players.clear();
+                cfg.active_player_stats.clear();
+                cfg.last_boost_payload.clear();
                 cfg.last_snapshot = Some(idle.clone());
                 cfg.active_source = "idle".into();
             }
+            let _ = app.emit("rl:boost-update", json!({ "players": {} }));
             let _ = app.emit("rl:scoreboard-update", &idle);
             emit_system_status(app, config);
         }
         StatsEvent::MatchEnded { winner_team_num } => {
-            let (is_online, is_replay, pl_id, pl_key, guid, my_team, scores, arena, overtime) = {
+            let (is_online, is_replay, pl_id, pl_key, guid, my_team, scores, arena, overtime, match_players) = {
                 let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                 cfg.stats_status.last_event = Some("MatchEnded".into());
                 (
@@ -726,6 +746,7 @@ fn handle_stats_event(
                     cfg.active_scores,
                     cfg.active_arena.clone(),
                     cfg.active_overtime,
+                    cfg.active_player_stats.clone(),
                 )
             };
 
@@ -746,6 +767,7 @@ fn handle_stats_event(
                         Some(scores.1),
                         Some(&arena),
                         overtime,
+                        match_players,
                         true,
                     ) {
                         append_diag_log(
@@ -856,11 +878,13 @@ fn process_stats_update_state(
     };
     let lobby_sig = format!("stats|{}|{}|{}", guid_key, state.playlist_id, sig_parts.join(","));
 
-    let (need_lookup, opts, existing_by_pid, prev_match_changed) = {
+    let (need_lookup, opts, existing_by_pid, prev_match_changed, boost_emit_later) = {
         let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
         let match_changed = cfg.active_match_guid.as_deref() != Some(guid_key.as_str());
         if match_changed {
             cfg.current_players.clear();
+            cfg.active_player_stats.clear();
+            cfg.last_boost_payload.clear();
             cfg.active_match_guid = Some(guid_key.clone());
         }
         cfg.active_my_team_num = my_team_num;
@@ -875,6 +899,59 @@ fn process_stats_update_state(
         cfg.stats_status.last_event = Some("UpdateState".into());
         cfg.active_source = "stats_api".into();
 
+        // Snapshot latest human scoreboard stats for MatchEnded history (preserves score/goals/assists/saves/shots/demos)
+        let mut live_stats: Vec<MatchPlayerStats> = Vec::with_capacity(humans.len());
+        let mut live_boost: HashMap<String, PlayerBoostTelemetry> = HashMap::new();
+        for target_team in [my_team_num, opp_team_num] {
+            for p in humans.iter().filter(|p| p.team_num == target_team) {
+                let (_tag, clean_name) = split_clan_tag(&p.name);
+                let is_local = cfg.local_log.matches_local_player(&p.primary_id, &p.name);
+                live_stats.push(MatchPlayerStats {
+                    name: clean_name,
+                    primary_id: Some(p.primary_id.clone()),
+                    platform: p.platform.clone(),
+                    team: if target_team == my_team_num {
+                        "blue".into()
+                    } else {
+                        "orange".into()
+                    },
+                    is_local,
+                    score: p.score,
+                    goals: p.goals,
+                    assists: p.assists,
+                    saves: p.saves,
+                    shots: p.shots,
+                    demos: p.demos,
+                    touches: p.touches,
+                });
+                if let Some(boost) = p.boost {
+                    live_boost.insert(
+                        p.primary_id.to_ascii_lowercase(),
+                        PlayerBoostTelemetry {
+                            boost,
+                            boosting: p.boosting,
+                            demolished: p.demolished,
+                        },
+                    );
+                }
+            }
+        }
+        if !live_stats.is_empty() {
+            cfg.active_player_stats = live_stats;
+        }
+
+        // Throttled lightweight boost telemetry emit (~14 Hz max, only when values actually change)
+        let now = now_ms();
+        let boost_to_emit = if live_boost != cfg.last_boost_payload
+            && now.saturating_sub(cfg.last_boost_emit_ms) >= 70
+        {
+            cfg.last_boost_emit_ms = now;
+            cfg.last_boost_payload = live_boost.clone();
+            Some(live_boost)
+        } else {
+            None
+        };
+
         // Check if roster, colors, or match changed — skip redundant 30Hz emissions!
         let sig_changed = cfg.last_lobby_sig != lobby_sig;
         let colors_changed = cfg.last_snapshot.as_ref().is_none_or(|s| {
@@ -885,6 +962,10 @@ fn process_stats_update_state(
         });
 
         if !sig_changed && !colors_changed {
+            drop(cfg);
+            if let Some(bm) = boost_to_emit {
+                let _ = app.emit("rl:boost-update", json!({ "players": bm }));
+            }
             return;
         }
 
@@ -892,13 +973,18 @@ fn process_stats_update_state(
             if let Some(ref mut snap) = cfg.last_snapshot {
                 snap.left_team = left_theme;
                 snap.right_team = right_theme;
-                snap.scanned_at_ms = now_ms();
+                snap.scanned_at_ms = now;
                 let updated = snap.clone();
                 drop(cfg);
+                if let Some(bm) = boost_to_emit {
+                    let _ = app.emit("rl:boost-update", json!({ "players": bm }));
+                }
                 let _ = app.emit("rl:scoreboard-update", &updated);
             }
             return;
         }
+
+        let boost_emit_later = boost_to_emit;
 
         cfg.last_lobby_sig = lobby_sig.clone();
         let existing: HashMap<String, Option<PlayerMmrRecord>> = cfg
@@ -914,8 +1000,12 @@ fn process_stats_update_state(
             mmr_api_base: cfg.mmr_api_base.clone(),
             rapidapi_key: cfg.rapidapi_key.clone(),
         };
-        (true, opts, existing, match_changed)
+        (true, opts, existing, match_changed, boost_emit_later)
     };
+
+    if let Some(bm) = boost_emit_later {
+        let _ = app.emit("rl:boost-update", json!({ "players": bm }));
+    }
 
     if !need_lookup || humans.is_empty() {
         return;

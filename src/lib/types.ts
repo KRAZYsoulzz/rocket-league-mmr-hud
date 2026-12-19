@@ -87,7 +87,14 @@ export interface AppSettings {
   opacity: number;
   showPeak: boolean;
   showDivision: boolean;
+  showBoost: boolean;
   playlistOverride: PlaylistKey | 'auto';
+}
+
+export interface PlayerBoostState {
+  boost: number;
+  boosting: boolean;
+  demolished: boolean;
 }
 
 export interface OcrStatus {
@@ -122,6 +129,21 @@ export interface PlaylistRecord {
   streak: number;
 }
 
+export interface MatchPlayerStats {
+  name: string;
+  primaryId?: string | null;
+  platform?: string | null;
+  team: TeamSide;
+  isLocal?: boolean;
+  score: number;
+  goals: number;
+  assists: number;
+  saves: number;
+  shots: number;
+  demos?: number;
+  touches?: number;
+}
+
 export interface SessionMatchSummary {
   matchGuid?: string | null;
   playlist: PlaylistKey;
@@ -131,6 +153,7 @@ export interface SessionMatchSummary {
   arena?: string | null;
   overtime: boolean;
   endedAtSec: number;
+  players?: MatchPlayerStats[];
 }
 
 export interface SessionState {

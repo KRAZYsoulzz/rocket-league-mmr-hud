@@ -58,6 +58,11 @@ pub struct StatsPlayerInfo {
     pub assists: i32,
     pub saves: i32,
     pub shots: i32,
+    pub demos: i32,
+    pub touches: i32,
+    pub boost: Option<u8>,
+    pub boosting: bool,
+    pub demolished: bool,
     pub is_bot: bool,
 }
 
@@ -355,6 +360,23 @@ fn parse_update_state(data: &Value) -> Option<LiveMatchState> {
             let assists = p.get("Assists").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let saves = p.get("Saves").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let shots = p.get("Shots").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let demos = p.get("Demos").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let touches = p.get("Touches").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let boost = p
+                .get("Boost")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_f64().map(|f| f.round() as i64))
+                })
+                .map(|b| b.clamp(0, 100) as u8);
+            let boosting = p
+                .get("bBoosting")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let demolished = p
+                .get("bDemolished")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             players.push(StatsPlayerInfo {
                 name,
@@ -367,6 +389,11 @@ fn parse_update_state(data: &Value) -> Option<LiveMatchState> {
                 assists,
                 saves,
                 shots,
+                demos,
+                touches,
+                boost,
+                boosting,
+                demolished,
                 is_bot,
             });
         }
@@ -511,7 +538,12 @@ mod tests {
                     "Goals": 2,
                     "Assists": 0,
                     "Saves": 1,
-                    "Shots": 4
+                    "Shots": 4,
+                    "Demos": 2,
+                    "Touches": 31,
+                    "Boost": 87,
+                    "bBoosting": true,
+                    "bDemolished": false
                 },
                 {
                     "Name": "ClubRival",
@@ -551,7 +583,13 @@ mod tests {
             assert_eq!(st.playlist, PlaylistKey::Ranked2v2);
             assert_eq!(st.players.len(), 2);
             assert_eq!(st.players[0].platform.as_deref(), Some("steam"));
+            assert_eq!(st.players[0].boost, Some(87));
+            assert!(st.players[0].boosting);
+            assert!(!st.players[0].demolished);
+            assert_eq!(st.players[0].demos, 2);
+            assert_eq!(st.players[0].touches, 31);
             assert_eq!(st.players[1].platform.as_deref(), Some("xbl"));
+            assert_eq!(st.players[1].boost, None);
             assert_eq!(st.teams[0].color_primary.as_deref(), Some("#22C55E"));
             assert_eq!(st.teams[1].color_primary.as_deref(), Some("#EF44AA"));
         }

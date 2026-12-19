@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_RECORDED_GUIDS: usize = 200;
-const MAX_RECENT_MATCHES: usize = 40;
+const MAX_RECENT_MATCHES: usize = 100;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -15,6 +15,29 @@ pub struct PlaylistRecord {
     pub losses: u32,
     /// Positive = win streak, negative = loss streak
     pub streak: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchPlayerStats {
+    pub name: String,
+    #[serde(default)]
+    pub primary_id: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// "blue" = local player's team, "orange" = opposing team
+    pub team: String,
+    #[serde(default)]
+    pub is_local: bool,
+    pub score: i32,
+    pub goals: i32,
+    pub assists: i32,
+    pub saves: i32,
+    pub shots: i32,
+    #[serde(default)]
+    pub demos: i32,
+    #[serde(default)]
+    pub touches: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +51,8 @@ pub struct SessionMatchSummary {
     pub arena: Option<String>,
     pub overtime: bool,
     pub ended_at_sec: u64,
+    #[serde(default)]
+    pub players: Vec<MatchPlayerStats>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +128,7 @@ pub fn record_match_result_detailed(
     opp_score: Option<i32>,
     arena: Option<&str>,
     overtime: bool,
+    players: Vec<MatchPlayerStats>,
     enforce_cooldown: bool,
 ) -> bool {
     let clean_guid = match_guid.map(str::trim).filter(|g| !g.is_empty());
@@ -150,6 +176,7 @@ pub fn record_match_result_detailed(
             arena: arena.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string()),
             overtime,
             ended_at_sec: now,
+            players,
         },
     );
     if state.recent_matches.len() > MAX_RECENT_MATCHES {
@@ -176,6 +203,7 @@ pub fn record_match_result(
         None,
         None,
         false,
+        Vec::new(),
         enforce_cooldown,
     )
 }
@@ -258,6 +286,20 @@ mod tests {
             Some(1),
             Some("Mannfield"),
             false,
+            vec![MatchPlayerStats {
+                name: "Soulzz".into(),
+                primary_id: Some("Steam|76561198025202947|0".into()),
+                platform: Some("steam".into()),
+                team: "blue".into(),
+                is_local: true,
+                score: 520,
+                goals: 2,
+                assists: 1,
+                saves: 2,
+                shots: 4,
+                demos: 1,
+                touches: 29,
+            }],
             true
         ));
         assert!(!record_match_result_detailed(
@@ -269,10 +311,13 @@ mod tests {
             Some(1),
             Some("Mannfield"),
             false,
+            Vec::new(),
             true
         ));
         assert_eq!(s.records["ranked_2v2"].wins, 1);
         assert_eq!(s.recent_matches.len(), 1);
+        assert_eq!(s.recent_matches[0].players.len(), 1);
+        assert_eq!(s.recent_matches[0].players[0].goals, 2);
     }
 
     #[test]

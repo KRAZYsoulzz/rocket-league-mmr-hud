@@ -1,7 +1,10 @@
+import { useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Activity,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Download,
   Flame,
   KeyRound,
@@ -18,15 +21,19 @@ import {
   Trophy,
   Unlock,
   UserCheck,
+  Users,
   X,
 } from 'lucide-react';
 import { buildClubPalette, platformBadge } from '../lib/colors';
+import { RankEmblem } from './RankEmblem';
 import {
   ALL_PLAYLISTS,
+  aggregateSquadSessionStats,
   formatShortTier,
   getRatingForPlaylist,
   playlistLabel,
   playlistShort,
+  sessionOverallStreak,
   tierColorClass,
   totalSessionTotals,
   winRatePercent,
@@ -55,6 +62,7 @@ interface BreakdownDeckProps {
   snapshot: ScoreboardSnapshot;
   session: SessionState;
   telemetry: SystemTelemetryStatus | null;
+  localPlayerMmr: PlayerMmrRecord | null;
   ocrStatus: OcrStatus | null;
   monitors: MonitorInfo[];
   activePlaylist: PlaylistKey;
@@ -92,6 +100,7 @@ export function BreakdownDeck({
   snapshot,
   session,
   telemetry,
+  localPlayerMmr,
   ocrStatus,
   monitors,
   activePlaylist,
@@ -127,12 +136,55 @@ export function BreakdownDeck({
   const leftPal = buildClubPalette(snapshot.leftTeam?.primaryColor, '#29C5FF');
   const rightPal = buildClubPalette(snapshot.rightTeam?.primaryColor, '#FF7A1A');
 
+  const [squadModeFilter, setSquadModeFilter] = useState<PlaylistKey | 'all'>('all');
+  const [squadStatView, setSquadStatView] = useState<'totals' | 'avg'>('totals');
+  const [expandedMatchKey, setExpandedMatchKey] = useState<string | null>(null);
+
   const totals = totalSessionTotals(session);
   const totalPct = winRatePercent(totals.wins, totals.losses);
+  const overallStreak = sessionOverallStreak(session);
 
   const statsConnected = telemetry?.statsApi?.connected ?? false;
   const localName = telemetry?.localPlayerName;
   const localPid = telemetry?.localPrimaryId;
+
+  const recentMatches = session.recentMatches ?? [];
+  const playedModes = Array.from(
+    new Set(
+      recentMatches
+        .filter((m) => (m.players?.length ?? 0) > 0)
+        .map((m) => m.playlist),
+    ),
+  );
+  const effectiveSquadFilter: PlaylistKey | 'all' =
+    squadModeFilter === 'all' || playedModes.includes(squadModeFilter) ? squadModeFilter : 'all';
+  const squadStats = aggregateSquadSessionStats(
+    recentMatches,
+    effectiveSquadFilter,
+    localPid,
+    localName,
+  );
+  const filteredMatches =
+    effectiveSquadFilter === 'all'
+      ? recentMatches
+      : recentMatches.filter((m) => m.playlist === effectiveSquadFilter);
+  const fmtStat = (total: number, games: number, decimals = 1) =>
+    squadStatView === 'totals'
+      ? String(total)
+      : games > 0
+        ? decimals === 0
+          ? String(Math.round(total / games))
+          : (total / games).toFixed(decimals)
+        : '0';
+  const localLobbyEntry = snapshot.players.find(
+    (p) =>
+      (localPid && p.primaryId && p.primaryId.toLowerCase() === localPid.toLowerCase()) ||
+      (localName && p.lookupName.toLowerCase() === localName.toLowerCase()),
+  );
+  const localPlaylists =
+    localLobbyEntry?.mmr?.playlists ??
+    localPlayerMmr?.playlists ??
+    (!inDesktop ? snapshot.players[0]?.mmr?.playlists : undefined);
 
   const renderTeamBox = (
     title: string,
@@ -181,12 +233,21 @@ export function BreakdownDeck({
                   {p.lookupName}
                 </span>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0">
                 {r?.peakSource === 'tracker' && r?.peakRating != null && (
                   <span className="font-mono-num text-[10px] text-slate-400">
                     PK {r.peakRating}
                   </span>
                 )}
+                <RankEmblem
+                  tierName={r?.tierName}
+                  size={22}
+                  title={
+                    r
+                      ? `${r.tierName}${r.divisionName ? ` · ${r.divisionName}` : ''}`
+                      : 'Unranked'
+                  }
+                />
                 <span
                   className="font-mono-num text-[13px] font-bold min-w-[36px] text-right"
                   style={{ color: pal.text }}
@@ -395,42 +456,45 @@ export function BreakdownDeck({
                                       : 'border-white/10 bg-black/30'
                                   }`}
                                 >
-                                  <div className="min-w-0">
-                                    <div className="flex items-center gap-1.5">
-                                      <span className="text-[11.5px] font-semibold text-white truncate">
-                                        {pl.name}
-                                      </span>
-                                      {isCurrent && (
-                                        <span className="text-[8.5px] font-bold uppercase px-1 py-px rounded bg-sky-400/25 text-sky-200 shrink-0">
-                                          Live
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <RankEmblem tierName={pl.tierName} size={30} />
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="text-[11.5px] font-semibold text-white truncate">
+                                          {pl.name.replace(/^Ranked\s+/i, '').replace(/\s+Matches$/i, '')}
                                         </span>
-                                      )}
-                                    </div>
-                                    <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                                      <span
-                                        className={`text-[9.5px] font-semibold px-1.5 py-px rounded border ${tierColorClass(
-                                          pl.tierName,
-                                        )}`}
-                                      >
-                                        {pl.tierName}
-                                        {pl.divisionName ? ` · ${pl.divisionName.replace('Division ', 'Div ')}` : ''}
-                                      </span>
-                                      {pl.matchesPlayed != null && (
-                                        <span className="text-[9.5px] text-slate-400 font-mono-num">
-                                          {pl.matchesPlayed} GP
-                                        </span>
-                                      )}
-                                      {pl.winStreak != null && pl.winStreak !== 0 && (
+                                        {isCurrent && (
+                                          <span className="text-[8.5px] font-bold uppercase px-1 py-px rounded bg-sky-400/25 text-sky-200 shrink-0">
+                                            Live
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                                         <span
-                                          className={`text-[9.5px] font-mono-num font-semibold ${
-                                            pl.winStreak > 0 ? 'text-emerald-300' : 'text-rose-300'
-                                          }`}
+                                          className={`text-[9.5px] font-semibold px-1.5 py-px rounded border ${tierColorClass(
+                                            pl.tierName,
+                                          )}`}
                                         >
-                                          {pl.winStreak > 0
-                                            ? `W${pl.winStreak}`
-                                            : `L${Math.abs(pl.winStreak)}`}
+                                          {pl.tierName}
+                                          {pl.divisionName ? ` · ${pl.divisionName.replace('Division ', 'Div ')}` : ''}
                                         </span>
-                                      )}
+                                        {pl.matchesPlayed != null && (
+                                          <span className="text-[9.5px] text-slate-400 font-mono-num">
+                                            {pl.matchesPlayed} GP
+                                          </span>
+                                        )}
+                                        {pl.winStreak != null && pl.winStreak !== 0 && (
+                                          <span
+                                            className={`text-[9.5px] font-mono-num font-semibold ${
+                                              pl.winStreak > 0 ? 'text-emerald-300' : 'text-rose-300'
+                                            }`}
+                                          >
+                                            {pl.winStreak > 0
+                                              ? `W${pl.winStreak}`
+                                              : `L${Math.abs(pl.winStreak)}`}
+                                          </span>
+                                        )}
+                                      </div>
                                     </div>
                                   </div>
                                   <div className="text-right shrink-0">
@@ -504,12 +568,25 @@ export function BreakdownDeck({
                       <div className="text-[10px] uppercase tracking-wider text-slate-400 font-semibold">
                         Total Session
                       </div>
-                      <div className="font-mono-num text-[18px] font-bold">
-                        <span className="text-emerald-300">{totals.wins}W</span>
-                        <span className="text-slate-500 mx-1.5">-</span>
-                        <span className="text-rose-300">{totals.losses}L</span>
+                      <div className="font-mono-num text-[18px] font-bold flex items-center gap-2">
+                        <span>
+                          <span className="text-emerald-300">{totals.wins}W</span>
+                          <span className="text-slate-500 mx-1.5">-</span>
+                          <span className="text-rose-300">{totals.losses}L</span>
+                        </span>
                         {totalPct != null && (
-                          <span className="text-[12px] text-slate-300 ml-2">{totalPct}%</span>
+                          <span className="text-[12px] text-slate-300">{totalPct}%</span>
+                        )}
+                        {overallStreak > 0 && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/18 border border-emerald-400/40 text-emerald-200 leading-none">
+                            <Flame className="w-3 h-3 text-amber-300" />
+                            W{overallStreak} Streak
+                          </span>
+                        )}
+                        {overallStreak < 0 && (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/18 border border-rose-400/40 text-rose-200 leading-none">
+                            L{Math.abs(overallStreak)} Streak
+                          </span>
                         )}
                       </div>
                     </div>
@@ -528,40 +605,63 @@ export function BreakdownDeck({
                     const rec = session.records[pl.key] ?? { wins: 0, losses: 0, streak: 0 };
                     const pct = winRatePercent(rec.wins, rec.losses);
                     const isCurrent = pl.key === activePlaylist;
+                    const myRank = localPlaylists?.find((p) => p.key === pl.key);
                     return (
                       <div
                         key={pl.key}
-                        className={`flex items-center justify-between px-3 py-2 rounded-lg border ${
+                        className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border ${
                           isCurrent
                             ? 'border-amber-400/45 bg-amber-500/10'
                             : 'border-white/10 bg-white/[0.025]'
                         }`}
                       >
-                        <div>
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-[12px] font-semibold text-white">
-                              {pl.label}
-                            </span>
-                            {isCurrent && (
-                              <span className="text-[8.5px] uppercase px-1 rounded bg-amber-400/25 text-amber-200 font-bold">
-                                Active
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <RankEmblem
+                            tierName={myRank?.tierName}
+                            size={32}
+                            title={
+                              myRank
+                                ? `${myRank.tierName}${myRank.divisionName ? ` · ${myRank.divisionName}` : ''} (${myRank.rating})`
+                                : 'Unranked'
+                            }
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-[12px] font-semibold text-white truncate">
+                                {pl.label}
                               </span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-2 mt-0.5 text-[11.5px] font-mono-num">
-                            <span className="text-emerald-300 font-bold">{rec.wins}W</span>
-                            <span className="text-rose-300 font-bold">{rec.losses}L</span>
-                            {pct != null && <span className="text-slate-300">{pct}%</span>}
-                            {rec.streak >= 2 && (
-                              <span className="text-amber-300 inline-flex items-center gap-0.5 font-bold">
-                                <Flame className="w-3 h-3" />W{rec.streak}
-                              </span>
-                            )}
-                            {rec.streak <= -2 && (
-                              <span className="text-rose-300 font-bold">
-                                L{Math.abs(rec.streak)}
-                              </span>
-                            )}
+                              {isCurrent && (
+                                <span className="text-[8.5px] uppercase px-1 rounded bg-amber-400/25 text-amber-200 font-bold shrink-0">
+                                  Active
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2 mt-0.5 text-[11.5px] font-mono-num flex-wrap">
+                              <span className="text-emerald-300 font-bold">{rec.wins}W</span>
+                              <span className="text-rose-300 font-bold">{rec.losses}L</span>
+                              {pct != null && <span className="text-slate-300">{pct}%</span>}
+                              {rec.streak > 0 && (
+                                <span
+                                  className={`inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[10px] font-bold border leading-none ${
+                                    rec.streak >= 2
+                                      ? 'bg-amber-500/18 border-amber-400/40 text-amber-200'
+                                      : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
+                                  }`}
+                                >
+                                  {rec.streak >= 2 && <Flame className="w-2.5 h-2.5" />}W{rec.streak}
+                                </span>
+                              )}
+                              {rec.streak < 0 && (
+                                <span className="inline-flex items-center px-1.5 py-px rounded text-[10px] font-bold border bg-rose-500/18 border-rose-400/40 text-rose-200 leading-none">
+                                  L{Math.abs(rec.streak)}
+                                </span>
+                              )}
+                              {myRank && (
+                                <span className="text-[10px] text-slate-400 font-semibold">
+                                  {myRank.rating}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         </div>
 
@@ -602,44 +702,278 @@ export function BreakdownDeck({
                   })}
                 </div>
 
-                {session.recentMatches && session.recentMatches.length > 0 && (
+                {/* Nightly Squad Scoreboard Totals & Averages */}
+                <div className="rounded-xl border border-white/12 bg-white/[0.025] p-3 flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-1.5">
+                      <Users className="w-3.5 h-3.5 text-sky-400" />
+                      <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-200">
+                        Nightly Squad Stats
+                      </span>
+                      {squadStats.length > 0 && (
+                        <span className="text-[10px] font-mono-num text-slate-400">
+                          ({filteredMatches.filter((m) => (m.players?.length ?? 0) > 0).length}G)
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <div className="inline-flex rounded-md border border-white/12 bg-black/40 p-0.5 text-[10px] font-semibold">
+                        <button
+                          onClick={() => setSquadStatView('totals')}
+                          className={`px-2 py-0.5 rounded transition ${
+                            squadStatView === 'totals'
+                              ? 'bg-sky-500/25 text-sky-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Totals
+                        </button>
+                        <button
+                          onClick={() => setSquadStatView('avg')}
+                          className={`px-2 py-0.5 rounded transition ${
+                            squadStatView === 'avg'
+                              ? 'bg-sky-500/25 text-sky-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Per-Game Avg
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {playedModes.length > 0 && (
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <button
+                        onClick={() => setSquadModeFilter('all')}
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition ${
+                          effectiveSquadFilter === 'all'
+                            ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                            : 'border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        All Modes
+                      </button>
+                      {playedModes.map((modeKey) => (
+                        <button
+                          key={modeKey}
+                          onClick={() => setSquadModeFilter(modeKey)}
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition ${
+                            effectiveSquadFilter === modeKey
+                              ? 'border-sky-400/50 bg-sky-500/20 text-sky-200'
+                              : 'border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {playlistShort(modeKey)}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {squadStats.length > 0 ? (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-[11px]">
+                        <thead>
+                          <tr className="text-[9.5px] uppercase tracking-wider text-slate-400 border-b border-white/10">
+                            <th className="py-1 pr-2 font-semibold">Player</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">GP</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">W-L</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">Score</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">G</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">A</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">SV</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">SH</th>
+                            <th className="py-1 pl-1.5 text-right font-semibold">Demos</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/5 font-mono-num">
+                          {squadStats.map((row) => {
+                            const plat = platformBadge(row.platform);
+                            return (
+                              <tr key={row.key} className="hover:bg-white/[0.03]">
+                                <td className="py-1.5 pr-2 font-sans">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    {plat && (
+                                      <span
+                                        className={`px-1 py-px rounded text-[8px] font-bold border leading-none shrink-0 ${plat.cls}`}
+                                      >
+                                        {plat.code}
+                                      </span>
+                                    )}
+                                    <span className="font-semibold text-white truncate max-w-[140px]">
+                                      {row.name}
+                                    </span>
+                                    {row.isLocal && (
+                                      <span className="text-[8.5px] uppercase px-1 py-px rounded bg-sky-400/20 text-sky-200 font-bold shrink-0">
+                                        You
+                                      </span>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="py-1.5 px-1.5 text-right text-slate-300">
+                                  {row.games}
+                                </td>
+                                <td className="py-1.5 px-1.5 text-right whitespace-nowrap">
+                                  <span className="text-emerald-300 font-semibold">{row.wins}</span>
+                                  <span className="text-slate-500">-</span>
+                                  <span className="text-rose-300 font-semibold">{row.losses}</span>
+                                </td>
+                                <td className="py-1.5 px-1.5 text-right font-bold text-white">
+                                  {fmtStat(row.score, row.games, 0)}
+                                </td>
+                                <td className="py-1.5 px-1.5 text-right text-sky-200 font-semibold">
+                                  {fmtStat(row.goals, row.games)}
+                                </td>
+                                <td className="py-1.5 px-1.5 text-right text-slate-200">
+                                  {fmtStat(row.assists, row.games)}
+                                </td>
+                                <td className="py-1.5 px-1.5 text-right text-emerald-200">
+                                  {fmtStat(row.saves, row.games)}
+                                </td>
+                                <td className="py-1.5 px-1.5 text-right text-slate-300">
+                                  {fmtStat(row.shots, row.games)}
+                                </td>
+                                <td className="py-1.5 pl-1.5 text-right text-amber-300">
+                                  {fmtStat(row.demos, row.games)}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="text-[11px] text-slate-400">
+                      Finish a match with Stats API connected to auto-save squad scoreboards and
+                      calculate nightly totals &amp; averages for you and your party.
+                    </div>
+                  )}
+                </div>
+
+                {filteredMatches.length > 0 && (
                   <div className="rounded-xl border border-white/10 bg-white/[0.02] p-3">
-                    <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400 mb-2">
-                      Recent Auto-Tracked Matches
+                    <div className="flex items-center justify-between mb-2">
+                      <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">
+                        Match Scoreboard History
+                      </div>
+                      <span className="text-[10px] text-slate-500">
+                        Click a match to inspect box score
+                      </span>
                     </div>
                     <div className="flex flex-col gap-1.5">
-                      {session.recentMatches.slice(0, 8).map((m, i) => (
-                        <div
-                          key={`${m.matchGuid ?? i}-${m.endedAtSec}`}
-                          className="flex items-center justify-between text-[11.5px] px-2.5 py-1.5 rounded-lg bg-black/30 border border-white/5"
-                        >
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase ${
-                                m.won
-                                  ? 'bg-emerald-500/20 text-emerald-300'
-                                  : 'bg-rose-500/20 text-rose-300'
+                      {filteredMatches.slice(0, 15).map((m, i) => {
+                        const rowKey = `${m.matchGuid ?? i}-${m.endedAtSec}`;
+                        const hasBox = (m.players?.length ?? 0) > 0;
+                        const isOpen = hasBox && expandedMatchKey === rowKey;
+                        return (
+                          <div
+                            key={rowKey}
+                            className="rounded-lg bg-black/30 border border-white/5 overflow-hidden"
+                          >
+                            <button
+                              type="button"
+                              disabled={!hasBox}
+                              onClick={() =>
+                                setExpandedMatchKey((prev) => (prev === rowKey ? null : rowKey))
+                              }
+                              className={`w-full flex items-center justify-between text-[11.5px] px-2.5 py-1.5 text-left transition ${
+                                hasBox ? 'hover:bg-white/[0.04] cursor-pointer' : 'cursor-default'
                               }`}
                             >
-                              {m.won ? 'WIN' : 'LOSS'}
-                            </span>
-                            <span className="font-semibold text-white">
-                              {playlistShort(m.playlist)}
-                            </span>
-                            {m.arena && <span className="text-slate-400">{m.arena}</span>}
-                            {m.overtime && (
-                              <span className="text-[9.5px] px-1 rounded bg-amber-500/20 text-amber-200 font-semibold">
-                                OT
-                              </span>
+                              <div className="flex items-center gap-2 min-w-0">
+                                {hasBox &&
+                                  (isOpen ? (
+                                    <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+                                  ) : (
+                                    <ChevronRight className="w-3 h-3 text-slate-400 shrink-0" />
+                                  ))}
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase shrink-0 ${
+                                    m.won
+                                      ? 'bg-emerald-500/20 text-emerald-300'
+                                      : 'bg-rose-500/20 text-rose-300'
+                                  }`}
+                                >
+                                  {m.won ? 'WIN' : 'LOSS'}
+                                </span>
+                                <span className="font-semibold text-white shrink-0">
+                                  {playlistShort(m.playlist)}
+                                </span>
+                                {m.arena && (
+                                  <span className="text-slate-400 truncate">{m.arena}</span>
+                                )}
+                                {m.overtime && (
+                                  <span className="text-[9.5px] px-1 rounded bg-amber-500/20 text-amber-200 font-semibold shrink-0">
+                                    OT
+                                  </span>
+                                )}
+                              </div>
+                              {m.myScore != null && m.oppScore != null && (
+                                <span className="font-mono-num font-bold text-slate-200 shrink-0 ml-2">
+                                  {m.myScore} - {m.oppScore}
+                                </span>
+                              )}
+                            </button>
+
+                            {isOpen && m.players && (
+                              <div className="px-2.5 pb-2 pt-1 border-t border-white/5 bg-black/35 overflow-x-auto">
+                                <table className="w-full text-left border-collapse text-[10.5px]">
+                                  <thead>
+                                    <tr className="text-[9px] uppercase tracking-wider text-slate-500">
+                                      <th className="py-1 pr-2">Player</th>
+                                      <th className="py-1 px-1.5 text-right">Score</th>
+                                      <th className="py-1 px-1.5 text-right">G</th>
+                                      <th className="py-1 px-1.5 text-right">A</th>
+                                      <th className="py-1 px-1.5 text-right">SV</th>
+                                      <th className="py-1 px-1.5 text-right">SH</th>
+                                      <th className="py-1 pl-1.5 text-right">Demos</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-white/5 font-mono-num">
+                                    {m.players.map((p, pi) => (
+                                      <tr key={`${p.primaryId ?? p.name}-${pi}`}>
+                                        <td className="py-1 pr-2 font-sans">
+                                          <span
+                                            className={`inline-block w-1.5 h-1.5 rounded-full mr-1.5 align-middle ${
+                                              p.team === 'blue' ? 'bg-sky-400' : 'bg-orange-400'
+                                            }`}
+                                          />
+                                          <span className="text-slate-100 font-medium">
+                                            {p.name}
+                                          </span>
+                                          {p.isLocal && (
+                                            <span className="ml-1 text-[8px] uppercase px-1 rounded bg-sky-500/20 text-sky-200 font-bold">
+                                              You
+                                            </span>
+                                          )}
+                                        </td>
+                                        <td className="py-1 px-1.5 text-right font-semibold text-white">
+                                          {p.score}
+                                        </td>
+                                        <td className="py-1 px-1.5 text-right text-sky-200">
+                                          {p.goals}
+                                        </td>
+                                        <td className="py-1 px-1.5 text-right text-slate-200">
+                                          {p.assists}
+                                        </td>
+                                        <td className="py-1 px-1.5 text-right text-emerald-200">
+                                          {p.saves}
+                                        </td>
+                                        <td className="py-1 px-1.5 text-right text-slate-300">
+                                          {p.shots}
+                                        </td>
+                                        <td className="py-1 pl-1.5 text-right text-amber-300">
+                                          {p.demos ?? 0}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
                             )}
                           </div>
-                          {m.myScore != null && m.oppScore != null && (
-                            <span className="font-mono-num font-bold text-slate-200">
-                              {m.myScore} - {m.oppScore}
-                            </span>
-                          )}
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
@@ -729,13 +1063,16 @@ export function BreakdownDeck({
                             key={`${pl.key}-${pl.name}`}
                             className="flex items-center justify-between px-2.5 py-2 rounded-lg bg-black/35 border border-white/10"
                           >
-                            <div className="min-w-0">
-                              <div className="text-[11.5px] font-semibold text-white truncate">
-                                {pl.name}
-                              </div>
-                              <div className="text-[10px] text-slate-400 mt-0.5">
-                                {formatShortTier(pl.tierName, pl.divisionName, true)}
-                                {pl.matchesPlayed != null ? ` · ${pl.matchesPlayed} GP` : ''}
+                            <div className="flex items-center gap-2 min-w-0">
+                              <RankEmblem tierName={pl.tierName} size={28} />
+                              <div className="min-w-0">
+                                <div className="text-[11.5px] font-semibold text-white truncate">
+                                  {pl.name.replace(/^Ranked\s+/i, '').replace(/\s+Matches$/i, '')}
+                                </div>
+                                <div className="text-[10px] text-slate-400 mt-0.5">
+                                  {formatShortTier(pl.tierName, pl.divisionName, true)}
+                                  {pl.matchesPlayed != null ? ` · ${pl.matchesPlayed} GP` : ''}
+                                </div>
                               </div>
                             </div>
                             <div className="text-right shrink-0">
@@ -820,29 +1157,40 @@ export function BreakdownDeck({
                     />
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2">
-                    <label className="flex items-center justify-between p-2.5 rounded-lg bg-white/[0.03] border border-white/10 cursor-pointer">
-                      <span className="text-[11px] font-semibold text-white">Show Peak MMR</span>
-                      <input
-                        type="checkbox"
-                        checked={settings.showPeak}
-                        onChange={(e) => updateSettings({ showPeak: e.target.checked })}
-                        className="w-4 h-4 accent-sky-400"
-                      />
-                    </label>
-                    <label className="flex items-center justify-between p-2.5 rounded-lg bg-white/[0.03] border border-white/10 cursor-pointer">
-                      <span className="text-[11px] font-semibold text-white">Rank Chip</span>
-                      <input
-                        type="checkbox"
-                        checked={settings.showDivision}
-                        onChange={(e) => updateSettings({ showDivision: e.target.checked })}
-                        className="w-4 h-4 accent-sky-400"
-                      />
-                    </label>
-                  </div>
+                  <label className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-white/[0.03] border border-white/10 cursor-pointer">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-white text-[11.5px]">Rank Tag</div>
+                      <div className="text-[10px] text-slate-400">
+                        Show colored rank &amp; division tags on overlay wings.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.showDivision}
+                      onChange={(e) => updateSettings({ showDivision: e.target.checked })}
+                      className="w-4 h-4 shrink-0 accent-sky-400"
+                    />
+                  </label>
 
-                  <label className="flex items-center justify-between p-2.5 rounded-lg bg-white/[0.03] border border-white/10 cursor-pointer">
-                    <div>
+                  <label className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-white/[0.03] border border-white/10 cursor-pointer">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-white text-[11.5px]">
+                        Live Boost Trackers
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        Live teammate boost bars on wings (all players in replays/spectator).
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.showBoost}
+                      onChange={(e) => updateSettings({ showBoost: e.target.checked })}
+                      className="w-4 h-4 shrink-0 accent-sky-400"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-white/[0.03] border border-white/10 cursor-pointer">
+                    <div className="min-w-0">
                       <div className="font-semibold text-white text-[11.5px]">
                         Visual OCR Fallback
                       </div>
@@ -854,7 +1202,7 @@ export function BreakdownDeck({
                       type="checkbox"
                       checked={settings.autoScan}
                       onChange={(e) => updateSettings({ autoScan: e.target.checked })}
-                      className="w-4 h-4 accent-sky-400"
+                      className="w-4 h-4 shrink-0 accent-sky-400"
                     />
                   </label>
                 </div>
@@ -925,7 +1273,7 @@ export function BreakdownDeck({
                       type="password"
                       value={settings.rapidApiKey}
                       onChange={(e) => updateSettings({ rapidApiKey: e.target.value })}
-                      placeholder="Optional — unlocks external Peak/GP/Streak & Epic name search"
+                      placeholder="Optional — unlocks external GP/Streak & Epic name search"
                       className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-[11.5px] text-white placeholder:text-slate-400"
                     />
                     <span className="text-[10px] text-slate-400 leading-snug">

@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { BreakdownDeck, type DeckTab } from './components/BreakdownDeck';
 import { HudWings } from './components/HudWings';
-import { DEMO_SESSION, DEMO_SNAPSHOT } from './lib/playlists';
+import { DEMO_BOOST, DEMO_SESSION, DEMO_SNAPSHOT } from './lib/playlists';
 import { bridge, isTauri, listenSafe } from './lib/tauriBridge';
 import type {
   AppSettings,
   MonitorInfo,
   OcrStatus,
+  PlayerBoostState,
   PlayerMmrRecord,
   PlaylistKey,
   ScoreboardSnapshot,
@@ -23,6 +24,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   opacity: 0.96,
   showPeak: true,
   showDivision: true,
+  showBoost: true,
   playlistOverride: 'auto',
 };
 
@@ -64,6 +66,13 @@ export default function App() {
   );
   const [selectedPlayer, setSelectedPlayer] = useState<string>(
     inDesktop ? '' : DEMO_SNAPSHOT.players[0].lookupName,
+  );
+
+  // Cached local player ratings (for Session Record rank emblems even outside a match)
+  const [localPlayerMmr, setLocalPlayerMmr] = useState<PlayerMmrRecord | null>(null);
+  const [fetchedLocalPid, setFetchedLocalPid] = useState<string>('');
+  const [boostByPid, setBoostByPid] = useState<Record<string, PlayerBoostState>>(
+    inDesktop ? {} : DEMO_BOOST,
   );
 
   // Manual lookup state
@@ -116,6 +125,9 @@ export default function App() {
           }
         }),
         listenSafe<SessionState>('rl:session-update', (s) => setSession(s)),
+        listenSafe<{ players: Record<string, PlayerBoostState> }>('rl:boost-update', (b) =>
+          setBoostByPid(b.players ?? {}),
+        ),
         listenSafe<SystemTelemetryStatus>('rl:system-status', (t) => setTelemetry(t)),
         listenSafe<{ scanning: boolean }>('rl:scan-state', (p) => setScanning(p.scanning)),
         listenSafe<{ note: string }>('rl:scan-note', (p) =>
@@ -147,6 +159,41 @@ export default function App() {
       unsubs.forEach((fn) => fn());
     };
   }, [inDesktop]);
+
+  useEffect(() => {
+    const localPid = telemetry?.localPrimaryId;
+    const localName = telemetry?.localPlayerName?.toLowerCase();
+    const inLobby = snapshot.players.find(
+      (p) =>
+        (localPid && p.primaryId && p.primaryId.toLowerCase() === localPid.toLowerCase()) ||
+        (localName && p.lookupName.toLowerCase() === localName),
+    );
+    if (inLobby?.mmr && inLobby.mmr.playlists.length > 0) {
+      setLocalPlayerMmr(inLobby.mmr);
+      if (localPid) setFetchedLocalPid(localPid);
+      return;
+    }
+    if (!inDesktop || !localPid || fetchedLocalPid === localPid) return;
+    let cancelled = false;
+    setFetchedLocalPid(localPid);
+    void bridge
+      .lookupPlayer(localPid, 'auto', settings.rapidApiKey || undefined, false)
+      .then((res) => {
+        if (!cancelled && res && res.playlists.length > 0) {
+          setLocalPlayerMmr(res);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    inDesktop,
+    snapshot.players,
+    telemetry?.localPrimaryId,
+    telemetry?.localPlayerName,
+    fetchedLocalPid,
+    settings.rapidApiKey,
+  ]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -254,6 +301,7 @@ export default function App() {
         inDesktop={inDesktop}
         settings={settings}
         snapshot={snapshot}
+        boostByPid={boostByPid}
         session={session}
         telemetry={telemetry}
         activePlaylist={activePlaylist}
@@ -274,6 +322,7 @@ export default function App() {
       snapshot={snapshot}
       session={session}
       telemetry={telemetry}
+      localPlayerMmr={localPlayerMmr}
       ocrStatus={ocrStatus}
       monitors={monitors}
       activePlaylist={activePlaylist}
