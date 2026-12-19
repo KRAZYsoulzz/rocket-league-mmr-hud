@@ -231,6 +231,13 @@ export default function App() {
 
   const renderWingRow = (p: PlayerLiveEntry, align: 'left' | 'right') => {
     const r = getRatingForPlaylist(p.mmr?.playlists, activePlaylist);
+    const needsKey = p.mmr?.status === 'needs_api_key';
+    const ratingText = r ? String(r.rating) : needsKey ? 'KEY' : '—';
+    const ratingColor = needsKey
+      ? 'text-amber-300'
+      : align === 'left'
+        ? 'text-sky-300'
+        : 'text-fuchsia-300';
     const isBlue = align === 'left';
     return (
       <div
@@ -249,14 +256,18 @@ export default function App() {
                 PK {r.peakRating}
               </span>
             )}
-            <span className="font-mono-num text-[13px] font-bold text-sky-300 min-w-[36px] whitespace-nowrap">
-              {r ? r.rating : '—'}
+            <span
+              className={`font-mono-num text-[13px] font-bold min-w-[36px] whitespace-nowrap ${ratingColor}`}
+            >
+              {ratingText}
             </span>
           </>
         ) : (
           <>
-            <span className="font-mono-num text-[13px] font-bold text-fuchsia-300 min-w-[36px] whitespace-nowrap">
-              {r ? r.rating : '—'}
+            <span
+              className={`font-mono-num text-[13px] font-bold min-w-[36px] whitespace-nowrap ${ratingColor}`}
+            >
+              {ratingText}
             </span>
             {settings.showPeak && r?.peakRating != null && (
               <span className="font-mono-num text-[10px] text-slate-300/85 whitespace-nowrap">

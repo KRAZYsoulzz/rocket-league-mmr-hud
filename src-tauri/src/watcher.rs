@@ -43,6 +43,7 @@ struct WatcherConfig {
     auto_scan: bool,
     last_lobby_sig: String,
     last_playlist: Option<PlaylistKey>,
+    current_players: Vec<PlayerLiveEntry>,
 }
 
 pub struct WatcherController {
@@ -66,6 +67,7 @@ impl Default for WatcherController {
                 auto_scan: true,
                 last_lobby_sig: String::new(),
                 last_playlist: None,
+                current_players: Vec::new(),
             })),
             session: Arc::new(Mutex::new(load_session())),
         }
@@ -117,7 +119,9 @@ impl WatcherController {
     }
 
     pub fn reset_lobby_memory(&self) {
-        self.config.lock().unwrap().last_lobby_sig.clear();
+        let mut cfg = self.config.lock().unwrap();
+        cfg.last_lobby_sig.clear();
+        cfg.current_players.clear();
     }
 
     pub fn start(&self, app: AppHandle, monitor_index: i32) {
@@ -238,13 +242,13 @@ impl WatcherController {
                                             header_text: String::new(),
                                             lobby_signature: lobby.lobby_signature,
                                         };
-                                        emit_and_resolve_scoreboard(&app, synthetic, api_key);
+                                        emit_and_merge_scoreboard(&app, &config, synthetic, api_key);
                                     }
                                 }
                             }
                         }
 
-                        // Target 2: In-game Tab / Replay scoreboard (exact crop, header-anchored, subtitle-filtered)
+                        // Target 2: In-game Tab / Replay scoreboard (merges any missing players!)
                         if !found_match {
                             if let Some((crop, cw, ch)) =
                                 crop_rgba_norm(&rgba, w, h, 0.25, 0.30, 0.72, 0.72)
@@ -265,7 +269,7 @@ impl WatcherController {
                                         if is_manual || parsed.lobby_signature != prev_sig {
                                             config.lock().unwrap().last_lobby_sig =
                                                 parsed.lobby_signature.clone();
-                                            emit_and_resolve_scoreboard(&app, parsed, api_key);
+                                            emit_and_merge_scoreboard(&app, &config, parsed, api_key);
                                         }
                                     }
                                 }
@@ -287,6 +291,7 @@ impl WatcherController {
                                 let pl = {
                                     let mut cfg = config.lock().unwrap();
                                     cfg.last_lobby_sig.clear();
+                                    cfg.current_players.clear();
                                     cfg.last_playlist.unwrap_or(PlaylistKey::Ranked2v2)
                                 };
                                 let mut sess = session.lock().unwrap();
@@ -309,21 +314,39 @@ impl WatcherController {
     }
 }
 
-fn emit_and_resolve_scoreboard(app: &AppHandle, parsed: ParsedScoreboard, api_key: Option<String>) {
-    // Emit immediately with detected names + playlist so UI feels instant
+fn emit_and_merge_scoreboard(
+    app: &AppHandle,
+    config: &Arc<Mutex<WatcherConfig>>,
+    parsed: ParsedScoreboard,
+    api_key: Option<String>,
+) {
+    // Reuse any already-resolved MMR records from earlier in this same match
+    // so catching a missing player off the Tab scoreboard never re-queries everyone.
+    let existing_by_name: std::collections::HashMap<String, Option<PlayerMmrRecord>> = {
+        let cfg = config.lock().unwrap();
+        cfg.current_players
+            .iter()
+            .map(|p| (p.lookup_name.to_ascii_lowercase(), p.mmr.clone()))
+            .collect()
+    };
+
     let initial_players: Vec<PlayerLiveEntry> = parsed
         .players
         .iter()
-        .map(|p| PlayerLiveEntry {
-            raw_name: p.raw_name.clone(),
-            lookup_name: p.lookup_name.clone(),
-            clan_tag: p.clan_tag.clone(),
-            team: match p.team {
-                crate::scoreboard::TeamSide::Blue => "blue".into(),
-                crate::scoreboard::TeamSide::Orange => "orange".into(),
-            },
-            confidence: p.confidence,
-            mmr: None,
+        .map(|p| {
+            let key = p.lookup_name.to_ascii_lowercase();
+            let reused_mmr = existing_by_name.get(&key).cloned().flatten();
+            PlayerLiveEntry {
+                raw_name: p.raw_name.clone(),
+                lookup_name: p.lookup_name.clone(),
+                clan_tag: p.clan_tag.clone(),
+                team: match p.team {
+                    crate::scoreboard::TeamSide::Blue => "blue".into(),
+                    crate::scoreboard::TeamSide::Orange => "orange".into(),
+                },
+                confidence: p.confidence,
+                mmr: reused_mmr,
+            }
         })
         .collect();
 
@@ -339,18 +362,23 @@ fn emit_and_resolve_scoreboard(app: &AppHandle, parsed: ParsedScoreboard, api_ke
         scanned_at_ms: now_ms(),
         players: initial_players,
         status_note: format!(
-            "Detected {} ({} players) — looking up MMR...",
+            "Detected {} ({} players) — looking up missing MMR...",
             parsed.playlist_label,
             parsed.players.len()
         ),
     };
     let _ = app.emit("rl:scoreboard-update", &snapshot);
 
-    // Resolve each player's MMR sequentially (friendly to rate limits) & stream updates
+    // Only query players that don't already have an MMR result this match
     for entry in snapshot.players.iter_mut() {
+        if entry.mmr.is_some() {
+            continue;
+        }
         let rec = lookup_player_mmr(&entry.lookup_name, None, api_key.as_deref(), false);
         entry.mmr = Some(rec);
     }
+
+    config.lock().unwrap().current_players = snapshot.players.clone();
 
     let ok_count = snapshot
         .players
