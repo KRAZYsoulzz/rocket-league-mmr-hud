@@ -191,10 +191,18 @@ impl WatcherController {
                     let w = mon.width as usize;
                     let h = mon.height as usize;
 
-                    // Run fast OCR on scoreboard trigger, passive Tab, manual F9, or every 3.5s
-                    // to catch loading screens, join feed ("joined the match"), and end-of-match Victory/Defeat.
+                    // Check once per match:
+                    // - While lobby isn't locked yet, check on scoreboard/Tab/every 2.5s.
+                    // - Once a match lobby IS locked, skip mid-match OCR except a light 10s check
+                    //   for end-of-match Victory/Defeat (or manual F9 / Tab with a new lobby).
                     let scoreboard_visible = has_scoreboard_signature(&rgba, w, h);
-                    let periodic_check = last_ocr_at.elapsed() >= Duration::from_millis(3500);
+                    let lobby_locked = !config.lock().unwrap().last_lobby_sig.is_empty();
+                    let min_interval = if lobby_locked {
+                        Duration::from_secs(10)
+                    } else {
+                        Duration::from_millis(2500)
+                    };
+                    let periodic_check = last_ocr_at.elapsed() >= min_interval;
                     if !is_manual && !hint_ready && !scoreboard_visible && !periodic_check {
                         std::thread::sleep(Duration::from_millis(320));
                         continue;
@@ -207,24 +215,31 @@ impl WatcherController {
                     if ocr_res.ok {
                         // 1) Check end-of-match Victory/Defeat banner for Session Record Tracker
                         if let Some(won) = detect_match_result(&ocr_res.texts) {
-                            let pl = config.lock().unwrap().last_playlist.unwrap_or(PlaylistKey::Ranked2v2);
+                            let pl = {
+                                let mut cfg = config.lock().unwrap();
+                                // Unlock for the next match after logging result
+                                cfg.last_lobby_sig.clear();
+                                cfg.last_playlist.unwrap_or(PlaylistKey::Ranked2v2)
+                            };
                             let mut sess = session.lock().unwrap();
                             if record_match_result(&mut sess, pl, won, true) {
                                 let _ = app.emit("rl:session-update", sess.clone());
                             }
                         }
 
-                        // 2) Check top-left join feed ("<name> joined the match")
-                        let joined = parse_join_feed_names(
-                            &ocr_res.texts,
-                            ocr_res.resized_image_width,
-                            ocr_res.resized_image_height,
-                        );
-                        if !joined.is_empty() {
-                            let _ = app.emit("rl:join-feed", json!({ "names": joined }));
+                        // 2) Only scan join feed while searching for this match's players
+                        if !lobby_locked || is_manual {
+                            let joined = parse_join_feed_names(
+                                &ocr_res.texts,
+                                ocr_res.resized_image_width,
+                                ocr_res.resized_image_height,
+                            );
+                            if !joined.is_empty() {
+                                let _ = app.emit("rl:join-feed", json!({ "names": joined }));
+                            }
                         }
 
-                        // 3) Full scoreboard parse (playlist + Blue/Orange players)
+                        // 3) Full scoreboard parse — locks once per match unless lobby signature changes
                         if let Some(parsed) =
                             parse_scoreboard_ocr(&ocr_res.texts, ocr_res.resized_image_width, ocr_res.resized_image_height)
                         {
