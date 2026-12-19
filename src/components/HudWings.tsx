@@ -44,6 +44,7 @@ export function HudWings({
   const leftPlayers = snapshot.players.filter((p) => p.team === 'blue');
   const rightPlayers = snapshot.players.filter((p) => p.team === 'orange');
   const hasLobby = leftPlayers.length > 0 || rightPlayers.length > 0;
+  const isSolo = Math.max(leftPlayers.length, rightPlayers.length) <= 1;
 
   const leftStyle = buildWingSurfaceStyle(snapshot.leftTeam?.primaryColor, 'left');
   const rightStyle = buildWingSurfaceStyle(snapshot.rightTeam?.primaryColor, 'right');
@@ -58,14 +59,20 @@ export function HudWings({
     const ratingText = ratingObj ? String(ratingObj.rating) : loading ? '...' : '\u2014';
 
     const nameEl = (
-      <span className="truncate max-w-[124px] text-[11px] font-semibold text-slate-100 whitespace-nowrap drop-shadow-sm">
+      <span
+        className={`truncate font-semibold text-slate-100 whitespace-nowrap drop-shadow-sm ${
+          isSolo ? 'max-w-[156px] text-[14px]' : 'max-w-[124px] text-[11px]'
+        }`}
+      >
         {p.lookupName}
       </span>
     );
     const platEl = plat ? (
       <span
         title={plat.label}
-        className={`px-1 py-[1px] rounded text-[8px] font-bold tracking-wider border leading-none shrink-0 ${plat.cls}`}
+        className={`rounded font-bold tracking-wider border leading-none shrink-0 ${
+          isSolo ? 'px-1.5 py-[2px] text-[9.5px]' : 'px-1 py-[1px] text-[8px]'
+        } ${plat.cls}`}
       >
         {plat.code}
       </span>
@@ -73,9 +80,9 @@ export function HudWings({
     const rankEl =
       settings.showDivision && ratingObj ? (
         <span
-          className={`text-[9.5px] font-semibold px-1.5 py-px rounded border whitespace-nowrap shrink-0 leading-tight ${tierColorClass(
-            ratingObj.tierName,
-          )}`}
+          className={`font-semibold rounded border whitespace-nowrap shrink-0 leading-tight ${
+            isSolo ? 'text-[11px] px-2 py-0.5' : 'text-[9.5px] px-1.5 py-px'
+          } ${tierColorClass(ratingObj.tierName)}`}
         >
           {ratingObj.tierName}
           {ratingObj.divisionName ? ` \u00b7 ${ratingObj.divisionName.replace('Division ', 'Div ')}` : ''}
@@ -83,9 +90,9 @@ export function HudWings({
       ) : null;
     const mmrEl = (
       <span
-        className={`font-mono-num text-[13px] font-bold min-w-[36px] whitespace-nowrap shrink-0 ${
-          loading ? 'animate-pulse text-slate-400' : ''
-        }`}
+        className={`font-mono-num font-bold whitespace-nowrap shrink-0 ${
+          isSolo ? 'text-[17px] min-w-[44px]' : 'text-[13px] min-w-[36px]'
+        } ${loading ? 'animate-pulse text-slate-400' : ''}`}
         style={loading ? undefined : { color: accentTextColor }}
       >
         {ratingText}
@@ -111,7 +118,9 @@ export function HudWings({
           : 'bg-gradient-to-r from-orange-500 via-amber-400 to-yellow-200';
     const boostNumEl = boostState ? (
       <span
-        className={`font-mono-num text-[9.5px] font-bold min-w-[22px] whitespace-nowrap shrink-0 tabular-nums ${boostColor}`}
+        className={`font-mono-num font-bold whitespace-nowrap shrink-0 tabular-nums ${
+          isSolo ? 'text-[11.5px] min-w-[26px]' : 'text-[9.5px] min-w-[22px]'
+        } ${boostColor}`}
         title={`Live boost: ${boostState.demolished ? 'Demolished' : `${boostPct}`}`}
       >
         {boostState.demolished ? 'KO' : boostPct}
@@ -121,10 +130,10 @@ export function HudWings({
     return (
       <div
         key={`${align}-${p.primaryId ?? p.lookupName}`}
-        className="flex flex-col gap-[2px]"
+        className={`flex flex-col ${isSolo ? 'gap-[4px]' : 'gap-[2px]'}`}
       >
         <div
-          className={`flex items-center gap-1.5 leading-tight ${
+          className={`flex items-center leading-tight ${isSolo ? 'gap-2' : 'gap-1.5'} ${
             align === 'left' ? 'justify-end text-right' : 'justify-start text-left'
           }`}
         >
@@ -148,9 +157,9 @@ export function HudWings({
         </div>
         {boostState && (
           <div
-            className={`w-full h-[3px] rounded-full bg-white/12 overflow-hidden flex ${
-              align === 'left' ? 'justify-end' : 'justify-start'
-            }`}
+            className={`w-full rounded-full bg-white/12 overflow-hidden flex ${
+              isSolo ? 'h-[4px]' : 'h-[3px]'
+            } ${align === 'left' ? 'justify-end' : 'justify-start'}`}
           >
             <div
               className={`h-full rounded-full transition-[width] duration-75 ease-linear ${boostBarGrad}`}
@@ -165,10 +174,10 @@ export function HudWings({
   const statsConnected = telemetry?.statsApi?.connected ?? false;
   const hudScale = Math.min(1.3, Math.max(0.5, settings.hudScale ?? 1.0));
   // Pixel-verified against real Rocket League frames (75%–100% Interface Scale on 16:9):
-  // - Bottom-inner corner sits at 9.55vw * hudScale from center (1–2px outside score box bottom)
+  // - Top-inner corner sits at 10.10vw * hudScale; skewX(±6.5deg) shifts bottom-inner inward to ~9.60vw * hudScale (2–3px parallel outside score box)
   // - Top-outer corner sits at 0.36vw * hudScale from top edge
   // - Full score-box outer height is 4.40vw (unscaled; scaled by transform: scale(hudScale))
-  const halfGapVw = +(9.55 * hudScale).toFixed(2);
+  const halfGapVw = +(10.10 * hudScale).toFixed(2);
   const topOffsetVw = +(0.36 * hudScale).toFixed(2);
 
   return (
@@ -178,62 +187,70 @@ export function HudWings({
       }`}
       style={{ opacity: settings.opacity }}
     >
-      {/* Center-flanking Rocket League Team MMR Wings (each independently anchored to 50% ± halfGapVw and full score-box height) */}
+      {/* Center-flanking Rocket League Team MMR Wings (soft rounded 6.5° slanted shells matching RL's score boxes) */}
       {hasLobby && (
         <>
           {/* LEFT WING: My Team */}
           <div
-            className="rl-wing-left absolute pointer-events-none flex flex-col justify-center pl-3.5 pr-4 py-1 min-w-[260px] max-w-[440px]"
+            className="rl-wing-left absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[460px]"
             style={{
               ...leftStyle.container,
               top: `${topOffsetVw}vw`,
               minHeight: '4.40vw',
               right: `calc(50% + ${halfGapVw}vw)`,
-              transform: `scale(${hudScale})`,
+              transform: `scale(${hudScale}) skewX(6.5deg)`,
               transformOrigin: 'top right',
             }}
           >
-            <div className="flex items-center justify-end gap-2 mb-0.5">
-              <span
-                className="font-display text-[9.5px] font-bold uppercase tracking-[0.14em]"
-                style={{ color: leftStyle.textColor }}
-              >
-                {playlistShort(activePlaylist)} MMR
-              </span>
-              {scanning && (
+            <div style={{ transform: 'skewX(-6.5deg)' }}>
+              <div className={`flex items-center justify-end gap-2 ${isSolo ? 'mb-1' : 'mb-0.5'}`}>
                 <span
-                  className="w-1.5 h-1.5 rounded-full animate-ping"
-                  style={{ backgroundColor: leftStyle.railColor }}
-                />
-              )}
-            </div>
-            <div className="flex flex-col gap-[3px]">
-              {leftPlayers.map((p) => renderRow(p, 'left', leftStyle.textColor))}
+                  className={`font-display font-bold uppercase tracking-[0.14em] ${
+                    isSolo ? 'text-[10.5px]' : 'text-[9.5px]'
+                  }`}
+                  style={{ color: leftStyle.textColor }}
+                >
+                  {playlistShort(activePlaylist)} MMR
+                </span>
+                {scanning && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full animate-ping"
+                    style={{ backgroundColor: leftStyle.railColor }}
+                  />
+                )}
+              </div>
+              <div className="flex flex-col gap-[3px]">
+                {leftPlayers.map((p) => renderRow(p, 'left', leftStyle.textColor))}
+              </div>
             </div>
           </div>
 
           {/* RIGHT WING: Opposing Team */}
           <div
-            className="rl-wing-right absolute pointer-events-none flex flex-col justify-center pl-4 pr-3.5 py-1 min-w-[260px] max-w-[440px]"
+            className="rl-wing-right absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[460px]"
             style={{
               ...rightStyle.container,
               top: `${topOffsetVw}vw`,
               minHeight: '4.40vw',
               left: `calc(50% + ${halfGapVw}vw)`,
-              transform: `scale(${hudScale})`,
+              transform: `scale(${hudScale}) skewX(-6.5deg)`,
               transformOrigin: 'top left',
             }}
           >
-            <div className="flex items-center justify-start gap-2 mb-0.5">
-              <span
-                className="font-display text-[9.5px] font-bold uppercase tracking-[0.14em]"
-                style={{ color: rightStyle.textColor }}
-              >
-                {playlistShort(activePlaylist)} MMR
-              </span>
-            </div>
-            <div className="flex flex-col gap-[3px]">
-              {rightPlayers.map((p) => renderRow(p, 'right', rightStyle.textColor))}
+            <div style={{ transform: 'skewX(6.5deg)' }}>
+              <div className={`flex items-center justify-start gap-2 ${isSolo ? 'mb-1' : 'mb-0.5'}`}>
+                <span
+                  className={`font-display font-bold uppercase tracking-[0.14em] ${
+                    isSolo ? 'text-[10.5px]' : 'text-[9.5px]'
+                  }`}
+                  style={{ color: rightStyle.textColor }}
+                >
+                  {playlistShort(activePlaylist)} MMR
+                </span>
+              </div>
+              <div className="flex flex-col gap-[3px]">
+                {rightPlayers.map((p) => renderRow(p, 'right', rightStyle.textColor))}
+              </div>
             </div>
           </div>
         </>

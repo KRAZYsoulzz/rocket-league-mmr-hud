@@ -25,20 +25,18 @@ body,
   overflow: hidden;
 }
 
-/* Inner bevels match Rocket League's real inward-tapering score-box angle (~6.5°)
-   across the full score-box height so both wings look bolted directly onto the score bug */
+/* Soft-cornered slanted wings matching Rocket League's rounded ~6.5° score boxes.
+   Inner content un-skews so text, badges, and boost meters stay crisp and upright. */
 .rl-wing-left {
-  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 100%, 0 100%);
-  border-bottom-left-radius: 7px;
+  border-radius: 10px;
 }
 
 .rl-wing-right {
-  clip-path: polygon(10px 0, 100% 0, 100% 100%, 0 100%);
-  border-bottom-right-radius: 7px;
+  border-radius: 10px;
 }
 
 .rl-record-card {
-  clip-path: polygon(10px 0, 100% 0, 100% 100%, 0 100%);
+  border-radius: 9px;
   background-image:
     linear-gradient(135deg, rgba(6, 10, 18, 0.93), rgba(14, 21, 34, 0.9)),
     url('/art/hud-banner.jpg');
