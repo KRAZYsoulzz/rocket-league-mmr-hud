@@ -952,8 +952,9 @@ pub fn detect_rl_hud_scale_strip(
             let g = rgba[idx + 1] as f32;
             let b = rgba[idx + 2] as f32;
             let sat = r.max(g).max(b) - r.min(g).min(b);
-            // Exclude bright white clock digits so they never look like a score box
-            if r > 195.0 && g > 195.0 && b > 195.0 && sat < 38.0 {
+            let px_luma = 0.299 * r + 0.587 * g + 0.114 * b;
+            // Exclude bright/anti-aliased white clock digits so they never look like a score box
+            if px_luma > 165.0 && sat < 48.0 {
                 continue;
             }
             rs += r;

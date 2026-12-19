@@ -164,13 +164,12 @@ export function HudWings({
 
   const statsConnected = telemetry?.statsApi?.connected ?? false;
   const hudScale = Math.min(1.3, Math.max(0.5, settings.hudScale ?? 1.0));
-  // Desktop HUD window is a 176px-tall top strip (100vw = full monitor width).
-  // Match Rocket League's exact score-box geometry on 16:9:
-  // - Outer slanted edge sits at ~9.55vw * hudScale per side
-  // - Outer top corner starts at ~0.32vw * hudScale below y=0
-  // - Full score-box outer height is ~4.0vw (unscaled; scaled by transform: scale(hudScale))
+  // Pixel-verified against real Rocket League frames (75%–100% Interface Scale on 16:9):
+  // - Bottom-inner corner sits at 9.55vw * hudScale from center (1–2px outside score box bottom)
+  // - Top-outer corner sits at 0.36vw * hudScale from top edge
+  // - Full score-box outer height is 4.40vw (unscaled; scaled by transform: scale(hudScale))
   const halfGapVw = +(9.55 * hudScale).toFixed(2);
-  const topOffsetVw = +(0.32 * hudScale).toFixed(2);
+  const topOffsetVw = +(0.36 * hudScale).toFixed(2);
 
   return (
     <div
@@ -188,7 +187,7 @@ export function HudWings({
             style={{
               ...leftStyle.container,
               top: `${topOffsetVw}vw`,
-              minHeight: '4.0vw',
+              minHeight: '4.40vw',
               right: `calc(50% + ${halfGapVw}vw)`,
               transform: `scale(${hudScale})`,
               transformOrigin: 'top right',
@@ -219,7 +218,7 @@ export function HudWings({
             style={{
               ...rightStyle.container,
               top: `${topOffsetVw}vw`,
-              minHeight: '4.0vw',
+              minHeight: '4.40vw',
               left: `calc(50% + ${halfGapVw}vw)`,
               transform: `scale(${hudScale})`,
               transformOrigin: 'top left',

@@ -15,8 +15,7 @@ use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, GetWindowRect, SetWindowDisplayAffinity,
     SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT,
 };
@@ -154,9 +153,9 @@ pub fn set_window_non_activating(_win: &WebviewWindow, _non_activating: bool) {}
 
 #[cfg(windows)]
 pub fn set_window_click_through(win: &WebviewWindow, enabled: bool) {
-    // Tauri v2 / Wry handles WebView2 hit-testing, and we explicitly enforce Win32
-    // WS_EX_TRANSPARENT + SWP_FRAMECHANGED so the top HUD strip never swallows clicks
-    // or triggers Windows activation chimes over Discord/browsers.
+    // Tauri v2 / Wry handles WebView2 hit-testing, and we set/clear WS_EX_TRANSPARENT
+    // directly WITHOUT SWP_FRAMECHANGED (calling SWP_FRAMECHANGED on a frameless Tauri v2
+    // window causes Windows 11 DWM to repaint a white Win32 titlebar + border!).
     let _ = win.set_ignore_cursor_events(enabled);
     if let Some(hwnd) = get_hwnd(win) {
         unsafe {
@@ -166,15 +165,6 @@ pub fn set_window_click_through(win: &WebviewWindow, enabled: bool) {
             if next != ex {
                 let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
             }
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-            );
         }
     }
 }

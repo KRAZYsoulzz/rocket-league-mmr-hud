@@ -939,8 +939,9 @@ fn process_stats_update_state(
             std::thread::Builder::new()
                 .name("rl-hud-scale-cal".into())
                 .spawn(move || {
-                    for attempt in 0..4 {
-                        std::thread::sleep(Duration::from_millis(if attempt == 0 { 1500 } else { 2000 }));
+                    let mut prev_reading: Option<f32> = None;
+                    for attempt in 0..6 {
+                        std::thread::sleep(Duration::from_millis(if attempt == 0 { 1800 } else { 1800 }));
                         let mon = resolve_monitor(mon_idx);
                         let strip_h =
                             (((mon.height as f32) * 0.07).round().max(48.0) as i32).min(mon.height);
@@ -951,19 +952,26 @@ fn process_stats_update_state(
                                 mon.height as usize,
                                 strip_h as usize,
                             ) {
-                                {
-                                    let mut c = cfg_c.lock().unwrap_or_else(|e| e.into_inner());
-                                    c.detected_hud_scale = Some(scale);
+                                // Require 2 consecutive matching readings (±3%) so transient goal/kickoff flashes never lock a wrong scale
+                                if let Some(prev) = prev_reading {
+                                    if (prev - scale).abs() <= 0.03 {
+                                        let locked = (((prev + scale) * 0.5) * 100.0).round() / 100.0;
+                                        {
+                                            let mut c = cfg_c.lock().unwrap_or_else(|e| e.into_inner());
+                                            c.detected_hud_scale = Some(locked);
+                                        }
+                                        append_diag_log(
+                                            "info",
+                                            "hud_scale",
+                                            &format!("Auto-calibrated RL HUD scale to {}%", (locked * 100.0).round() as i32),
+                                            None,
+                                        );
+                                        let _ = app_c.emit("rl:hud-scale-detected", json!({ "scale": locked }));
+                                        emit_system_status(&app_c, &cfg_c);
+                                        break;
+                                    }
                                 }
-                                append_diag_log(
-                                    "info",
-                                    "hud_scale",
-                                    &format!("Auto-calibrated RL HUD scale to {}%", (scale * 100.0).round() as i32),
-                                    None,
-                                );
-                                let _ = app_c.emit("rl:hud-scale-detected", json!({ "scale": scale }));
-                                emit_system_status(&app_c, &cfg_c);
-                                break;
+                                prev_reading = Some(scale);
                             }
                         }
                     }
