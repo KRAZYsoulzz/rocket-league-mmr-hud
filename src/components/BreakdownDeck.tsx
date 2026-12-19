@@ -22,7 +22,6 @@ import {
 import { buildClubPalette, platformBadge } from '../lib/colors';
 import {
   ALL_PLAYLISTS,
-  averageTeamMmr,
   formatShortTier,
   getRatingForPlaylist,
   playlistLabel,
@@ -117,8 +116,6 @@ export function BreakdownDeck({
 
   const leftPal = buildClubPalette(snapshot.leftTeam?.primaryColor, '#29C5FF');
   const rightPal = buildClubPalette(snapshot.rightTeam?.primaryColor, '#FF7A1A');
-  const leftAvg = averageTeamMmr(snapshot.players, 'blue', activePlaylist);
-  const rightAvg = averageTeamMmr(snapshot.players, 'orange', activePlaylist);
 
   const totals = totalSessionTotals(session);
   const totalPct = winRatePercent(totals.wins, totals.losses);
@@ -130,7 +127,6 @@ export function BreakdownDeck({
   const renderTeamBox = (
     title: string,
     players: PlayerLiveEntry[],
-    avg: number | null,
     pal: ReturnType<typeof buildClubPalette>,
   ) => (
     <div
@@ -142,7 +138,6 @@ export function BreakdownDeck({
     >
       <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider">
         <span style={{ color: pal.text }}>{title}</span>
-        {avg != null && <span className="font-mono-num text-slate-300">AVG {avg}</span>}
       </div>
       <div className="flex flex-col gap-1">
         {players.map((p) => {
@@ -177,9 +172,9 @@ export function BreakdownDeck({
                 </span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
-                {r?.peakRating != null && (
+                {r?.peakSource === 'tracker' && r?.peakRating != null && (
                   <span className="font-mono-num text-[10px] text-slate-400">
-                    {r.peakSource === 'tracker' ? 'PK' : 'HI'} {r.peakRating}
+                    PK {r.peakRating}
                   </span>
                 )}
                 <span
@@ -323,13 +318,11 @@ export function BreakdownDeck({
                       {renderTeamBox(
                         `${snapshot.leftTeam?.name || 'MY TEAM'} (YOUR TEAM)`,
                         leftPlayers,
-                        leftAvg,
                         leftPal,
                       )}
                       {renderTeamBox(
                         `${snapshot.rightTeam?.name || 'OPPONENTS'}`,
                         rightPlayers,
-                        rightAvg,
                         rightPal,
                       )}
                     </div>
@@ -424,9 +417,9 @@ export function BreakdownDeck({
                                     <div className="font-mono-num text-[15px] font-bold text-white">
                                       {pl.rating}
                                     </div>
-                                    {pl.peakRating != null && (
+                                    {pl.peakSource === 'tracker' && pl.peakRating != null && (
                                       <div className="font-mono-num text-[9.5px] text-slate-300">
-                                        {pl.peakSource === 'tracker' ? 'PK' : 'HI'} {pl.peakRating}
+                                        PK {pl.peakRating}
                                       </div>
                                     )}
                                   </div>
@@ -729,9 +722,9 @@ export function BreakdownDeck({
                               <div className="font-mono-num text-[14px] font-bold text-sky-300">
                                 {pl.rating}
                               </div>
-                              {pl.peakRating != null && (
+                              {pl.peakSource === 'tracker' && pl.peakRating != null && (
                                 <div className="font-mono-num text-[9.5px] text-slate-400">
-                                  {pl.peakSource === 'tracker' ? 'PK' : 'HI'} {pl.peakRating}
+                                  PK {pl.peakRating}
                                 </div>
                               )}
                             </div>

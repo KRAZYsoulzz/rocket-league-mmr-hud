@@ -1,10 +1,9 @@
 import { Flame, Maximize2 } from 'lucide-react';
 import { buildWingSurfaceStyle, platformBadge } from '../lib/colors';
 import {
-  averageTeamMmr,
-  formatShortTier,
   getRatingForPlaylist,
   playlistShort,
+  tierColorClass,
   winRatePercent,
 } from '../lib/playlists';
 import type {
@@ -46,9 +45,6 @@ export function HudWings({
   const leftStyle = buildWingSurfaceStyle(snapshot.leftTeam?.primaryColor, 'left');
   const rightStyle = buildWingSurfaceStyle(snapshot.rightTeam?.primaryColor, 'right');
 
-  const leftAvg = averageTeamMmr(snapshot.players, 'blue', activePlaylist);
-  const rightAvg = averageTeamMmr(snapshot.players, 'orange', activePlaylist);
-
   const activeRecord = session.records[activePlaylist] ?? { wins: 0, losses: 0, streak: 0 };
   const activeWinPct = winRatePercent(activeRecord.wins, activeRecord.losses);
 
@@ -57,14 +53,9 @@ export function HudWings({
     const loading = p.mmr == null;
     const plat = platformBadge(p.platform ?? p.mmr?.platform);
     const ratingText = ratingObj ? String(ratingObj.rating) : loading ? '...' : '\u2014';
-    const peakTag = ratingObj?.peakSource === 'tracker' ? 'PK' : 'HI';
-    const rankChip =
-      settings.showDivision && ratingObj && ratingObj.tierName !== 'Unranked'
-        ? formatShortTier(ratingObj.tierName, ratingObj.divisionName, true)
-        : null;
 
     const nameEl = (
-      <span className="truncate max-w-[116px] text-[11px] font-semibold text-slate-100 whitespace-nowrap drop-shadow-sm">
+      <span className="truncate max-w-[124px] text-[11px] font-semibold text-slate-100 whitespace-nowrap drop-shadow-sm">
         {p.lookupName}
       </span>
     );
@@ -77,16 +68,22 @@ export function HudWings({
       </span>
     ) : null;
     const peakEl =
-      settings.showPeak && ratingObj?.peakRating != null ? (
+      settings.showPeak && ratingObj?.peakSource === 'tracker' && ratingObj?.peakRating != null ? (
         <span className="font-mono-num text-[9.5px] text-slate-300/85 whitespace-nowrap shrink-0">
-          {peakTag} {ratingObj.peakRating}
+          PK {ratingObj.peakRating}
         </span>
       ) : null;
-    const rankEl = rankChip ? (
-      <span className="font-mono-num text-[9px] text-slate-300/90 px-1 py-[1px] rounded bg-white/[0.07] whitespace-nowrap shrink-0">
-        {rankChip}
-      </span>
-    ) : null;
+    const rankEl =
+      settings.showDivision && ratingObj ? (
+        <span
+          className={`text-[9.5px] font-semibold px-1.5 py-px rounded border whitespace-nowrap shrink-0 leading-tight ${tierColorClass(
+            ratingObj.tierName,
+          )}`}
+        >
+          {ratingObj.tierName}
+          {ratingObj.divisionName ? ` \u00b7 ${ratingObj.divisionName.replace('Division ', 'Div ')}` : ''}
+        </span>
+      ) : null;
     const mmrEl = (
       <span
         className={`font-mono-num text-[13px] font-bold min-w-[36px] whitespace-nowrap shrink-0 ${
@@ -143,13 +140,10 @@ export function HudWings({
         >
           {/* LEFT WING: My Team */}
           <div
-            className="rl-wing-left pl-3.5 pr-4 py-1.5 min-w-[248px] max-w-[335px]"
+            className="rl-wing-left pl-3.5 pr-4 py-1.5 min-w-[260px] max-w-[440px]"
             style={leftStyle.container}
           >
             <div className="flex items-center justify-end gap-2 mb-0.5">
-              {leftAvg != null && (
-                <span className="font-mono-num text-[9px] text-slate-300/80">AVG {leftAvg}</span>
-              )}
               <span
                 className="font-display text-[9.5px] font-bold uppercase tracking-[0.14em]"
                 style={{ color: leftStyle.textColor }}
@@ -170,7 +164,7 @@ export function HudWings({
 
           {/* RIGHT WING: Opposing Team */}
           <div
-            className="rl-wing-right pl-4 pr-3.5 py-1.5 min-w-[248px] max-w-[335px]"
+            className="rl-wing-right pl-4 pr-3.5 py-1.5 min-w-[260px] max-w-[440px]"
             style={rightStyle.container}
           >
             <div className="flex items-center justify-start gap-2 mb-0.5">
@@ -180,9 +174,6 @@ export function HudWings({
               >
                 {playlistShort(activePlaylist)} MMR
               </span>
-              {rightAvg != null && (
-                <span className="font-mono-num text-[9px] text-slate-300/80">AVG {rightAvg}</span>
-              )}
             </div>
             <div className="flex flex-col gap-[3px]">
               {rightPlayers.map((p) => renderRow(p, 'right', rightStyle.textColor))}
