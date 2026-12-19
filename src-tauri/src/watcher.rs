@@ -2,7 +2,8 @@ use crate::capture::{capture_rect_rgba, check_fortnite_visibility_on_monitor, re
 use crate::mmr::{lookup_player_mmr, PlayerMmrRecord};
 use crate::ocr::{detect_rgba, get_status};
 use crate::scoreboard::{
-    crop_rgba_norm, detect_match_result, parse_right_lobby_panel, ParsedScoreboard, PlaylistKey,
+    crop_rgba_norm, detect_match_result, parse_ingame_scoreboard_crop, parse_right_lobby_panel,
+    ParsedScoreboard, PlaylistKey,
 };
 use crate::session::{load_session, record_match_result, SessionState};
 use serde::{Deserialize, Serialize};
@@ -207,7 +208,9 @@ impl WatcherController {
                     last_ocr_at = Instant::now();
                     let _ = app.emit("rl:scan-state", json!({ "scanning": true }));
 
-                    if !lobby_locked || is_manual {
+                    if !lobby_locked || is_manual || hint_ready {
+                        // Target 1: Right-side match-start panel (Server: / READY)
+                        let mut found_match = false;
                         if let Some((crop, cw, ch)) = crop_rgba_norm(&rgba, w, h, 0.72, 0.30, 1.0, 0.78) {
                             let lobby_ocr = detect_rgba(&crop, cw, ch);
                             if lobby_ocr.ok {
@@ -216,6 +219,7 @@ impl WatcherController {
                                     lobby_ocr.resized_image_width,
                                     lobby_ocr.resized_image_height,
                                 ) {
+                                    found_match = true;
                                     let (prev_sig, api_key) = {
                                         let mut cfg = config.lock().unwrap();
                                         cfg.last_playlist = Some(lobby.playlist);
@@ -236,13 +240,43 @@ impl WatcherController {
                                         };
                                         emit_and_resolve_scoreboard(&app, synthetic, api_key);
                                     }
-                                } else if is_manual {
-                                    let _ = app.emit(
-                                        "rl:scan-note",
-                                        json!({ "note": "Waiting for the right-side match-start panel." }),
-                                    );
                                 }
                             }
+                        }
+
+                        // Target 2: In-game Tab / Replay scoreboard (exact crop, header-anchored, subtitle-filtered)
+                        if !found_match {
+                            if let Some((crop, cw, ch)) =
+                                crop_rgba_norm(&rgba, w, h, 0.25, 0.30, 0.72, 0.72)
+                            {
+                                let sb_ocr = detect_rgba(&crop, cw, ch);
+                                if sb_ocr.ok {
+                                    if let Some(parsed) = parse_ingame_scoreboard_crop(
+                                        &sb_ocr.texts,
+                                        sb_ocr.resized_image_width,
+                                        sb_ocr.resized_image_height,
+                                    ) {
+                                        found_match = true;
+                                        let (prev_sig, api_key) = {
+                                            let mut cfg = config.lock().unwrap();
+                                            cfg.last_playlist = Some(parsed.playlist);
+                                            (cfg.last_lobby_sig.clone(), cfg.api_key.clone())
+                                        };
+                                        if is_manual || parsed.lobby_signature != prev_sig {
+                                            config.lock().unwrap().last_lobby_sig =
+                                                parsed.lobby_signature.clone();
+                                            emit_and_resolve_scoreboard(&app, parsed, api_key);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !found_match && is_manual {
+                            let _ = app.emit(
+                                "rl:scan-note",
+                                json!({ "note": "Waiting for match-start panel or Tab scoreboard." }),
+                            );
                         }
                     } else if let Some((crop, cw, ch)) =
                         crop_rgba_norm(&rgba, w, h, 0.22, 0.10, 0.78, 0.48)

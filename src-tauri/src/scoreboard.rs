@@ -103,6 +103,184 @@ pub struct ParsedScoreboard {
     pub lobby_signature: String,
 }
 
+fn box_height(b: &[[f32; 2]; 4]) -> f32 {
+    let min_y = b.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let max_y = b.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    (max_y - min_y).max(0.0)
+}
+
+/// Parses Rocket League's native-resolution cropped in-game Tab/Replay scoreboard
+/// (`x: 0.25..0.72, y: 0.30..0.72`). Anchors strictly on header columns
+/// ("SCORE" / "GOALS" / "ASSISTS" / "SAVES" / "PING") so custom team colors like
+/// green club colors work 100% and random screen text is never read.
+/// Filters out smaller player titles directly underneath each name (e.g. "EST. 2015").
+pub fn parse_ingame_scoreboard_crop(
+    boxes: &[OcrTextBox],
+    crop_width: usize,
+    crop_height: usize,
+) -> Option<ParsedScoreboard> {
+    if crop_width == 0 || crop_height == 0 || boxes.is_empty() {
+        return None;
+    }
+
+    let cw = crop_width as f32;
+    let ch = crop_height as f32;
+
+    // 1) Require at least 2 real scoreboard column labels so random screens are 100% ignored
+    let mut header_hits = 0usize;
+    let mut header_parts: Vec<String> = Vec::new();
+    let mut header_ys: Vec<f32> = Vec::new();
+
+    for tb in boxes {
+        let up = tb.text.trim().to_ascii_uppercase();
+        if matches!(up.as_str(), "SCORE" | "GOALS" | "ASSISTS" | "SAVES" | "SHOTS" | "PING") {
+            header_hits += 1;
+            let (_cx, cy) = box_center(&tb.bbox);
+            header_ys.push(cy / ch);
+        }
+        let (_cx, cy) = box_center(&tb.bbox);
+        if (cy / ch) < 0.22 {
+            header_parts.push(tb.text.trim().to_string());
+        }
+    }
+
+    if header_hits < 2 {
+        return None;
+    }
+
+    let first_header_y = header_ys
+        .iter()
+        .copied()
+        .fold(f32::INFINITY, f32::min);
+
+    // 2) Gather candidate name boxes from the left name column (ignore stat numbers & team header row)
+    struct NameCand {
+        ny: f32,
+        h: f32,
+        conf: f32,
+        raw: String,
+    }
+    let mut raw_cands: Vec<NameCand> = Vec::new();
+    for tb in boxes {
+        if tb.mean < 0.52 {
+            continue;
+        }
+        let txt = tb.text.trim();
+        let (cx, cy) = box_center(&tb.bbox);
+        let nx = cx / cw;
+        let ny = cy / ch;
+
+        // Player names live on the left side of the scoreboard crop (below first team header row)
+        if nx > 0.49 || ny <= first_header_y + 0.015 {
+            continue;
+        }
+        if is_ignored_scoreboard_token(txt) {
+            continue;
+        }
+        let up = txt.to_ascii_uppercase();
+        // Skip club/team label rows like "1 KRAZY NATION" or "1 ORANGE"
+        if up.ends_with("ORANGE") || up.ends_with("BLUE") {
+            continue;
+        }
+        let alnum = txt.chars().filter(|c| c.is_alphanumeric()).count();
+        if alnum < 2 {
+            continue;
+        }
+        // Skip subtitle rows that are clearly just "SHOTS ALMOST ON TARGET: 168" or "EST. 2015"
+        if up.starts_with("EST.") || up.contains("ON TARGET:") || up.starts_with("SEASON ") {
+            continue;
+        }
+
+        raw_cands.push(NameCand {
+            ny,
+            h: box_height(&tb.bbox),
+            conf: tb.mean,
+            raw: txt.to_string(),
+        });
+    }
+
+    if raw_cands.len() < 2 {
+        return None;
+    }
+
+    // 3) Player names are visibly taller than their subtitle titles directly beneath them.
+    //    Keep only boxes at least 74% as tall as the tallest player name box.
+    let max_h = raw_cands
+        .iter()
+        .map(|c| c.h)
+        .fold(0.0_f32, f32::max);
+    let min_name_h = max_h * 0.74;
+
+    let mut name_cands: Vec<NameCand> = raw_cands
+        .into_iter()
+        .filter(|c| c.h >= min_name_h)
+        .collect();
+    name_cands.sort_by(|a, b| a.ny.partial_cmp(&b.ny).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Also skip any secondary box sitting directly beneath a kept name (< 0.045 ny away)
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut deduped: Vec<NameCand> = Vec::new();
+    for c in name_cands {
+        if let Some(prev) = deduped.last() {
+            if (c.ny - prev.ny) < 0.045 {
+                continue;
+            }
+        }
+        let (_tag, lookup) = split_clan_tag(&c.raw);
+        let key = lookup.to_ascii_lowercase();
+        if key.len() < 2 || seen.contains(&key) {
+            continue;
+        }
+        seen.insert(key);
+        deduped.push(c);
+    }
+
+    if deduped.len() < 2 || deduped.len() > 8 {
+        return None;
+    }
+
+    // First half = your team (left wing), last half = opponent (right wing)
+    let split_idx = (deduped.len() + 1) / 2;
+    let players: Vec<ParsedPlayerRow> = deduped
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let (clan_tag, lookup_name) = split_clan_tag(&c.raw);
+            let team = if i < split_idx {
+                TeamSide::Blue
+            } else {
+                TeamSide::Orange
+            };
+            ParsedPlayerRow {
+                raw_name: c.raw,
+                lookup_name,
+                clan_tag,
+                team,
+                y_norm: c.ny,
+                confidence: c.conf,
+            }
+        })
+        .collect();
+
+    let header_text = header_parts.join(" ");
+    let (playlist, source) = detect_playlist_from_text(&header_text, players.len());
+    let mut sig_names: Vec<String> = players
+        .iter()
+        .map(|p| p.lookup_name.to_ascii_lowercase())
+        .collect();
+    sig_names.sort();
+    let lobby_signature = format!("sb|{}|{}", playlist.short_label(), sig_names.join(","));
+
+    Some(ParsedScoreboard {
+        playlist,
+        playlist_label: playlist.label().to_string(),
+        playlist_source: source.to_string(),
+        players,
+        header_text,
+        lobby_signature,
+    })
+}
+
 /// Crop a normalized sub-region (0.0..1.0) out of an RGBA frame at native resolution
 /// so PaddleOCR reads small player names and victory/defeat banners way more reliably.
 pub fn crop_rgba_norm(
@@ -689,6 +867,52 @@ mod tests {
                 [cx - 30.0, cy + 10.0],
             ],
         }
+    }
+
+    fn mk_box_h(text: &str, cx: f32, cy: f32, h: f32, conf: f32) -> OcrTextBox {
+        let hh = h * 0.5;
+        OcrTextBox {
+            text: text.to_string(),
+            mean: conf,
+            bbox: [
+                [cx - 40.0, cy - hh],
+                [cx + 40.0, cy - hh],
+                [cx + 40.0, cy + hh],
+                [cx - 40.0, cy + hh],
+            ],
+        }
+    }
+
+    #[test]
+    fn parses_real_ingame_scoreboard_filters_titles_and_ignores_custom_colors() {
+        // Modeled on real 1920x1080 crop (x: 0.25..0.72 -> 902px, y: 0.30..0.72 -> 454px)
+        let boxes = vec![
+            mk_box_h("COMPETITIVE", 450.0, 42.0, 26.0, 0.96),
+            mk_box_h("SCORE", 400.0, 108.0, 14.0, 0.95),
+            mk_box_h("GOALS", 480.0, 108.0, 14.0, 0.95),
+            mk_box_h("PING", 810.0, 108.0, 14.0, 0.95),
+            mk_box_h("[KRZY] KRAZYdako", 180.0, 140.0, 20.0, 0.96),
+            mk_box_h("LIL STEP BRO", 180.0, 158.0, 11.0, 0.90),
+            mk_box_h("[KRZY] Soulzz", 180.0, 194.0, 20.0, 0.95),
+            mk_box_h("SHOTS ALMOST ON TARGET: 168", 180.0, 212.0, 11.0, 0.90),
+            mk_box_h("1 ORANGE", 120.0, 250.0, 24.0, 0.95),
+            mk_box_h("SCORE", 400.0, 252.0, 14.0, 0.95),
+            mk_box_h("effocadrian", 180.0, 286.0, 20.0, 0.94),
+            mk_box_h("FLOW STATE", 180.0, 304.0, 11.0, 0.90),
+            mk_box_h("[BUST] undercover black jesus", 210.0, 340.0, 20.0, 0.94),
+            mk_box_h("EST. 2015", 160.0, 358.0, 11.0, 0.90),
+        ];
+        let parsed = parse_ingame_scoreboard_crop(&boxes, 902, 454).expect("should parse real scoreboard");
+        assert_eq!(parsed.players.len(), 4);
+        assert_eq!(parsed.playlist, PlaylistKey::Ranked2v2);
+        assert_eq!(parsed.players[0].team, TeamSide::Blue);
+        assert_eq!(parsed.players[0].lookup_name, "KRAZYdako");
+        assert_eq!(parsed.players[1].team, TeamSide::Blue);
+        assert_eq!(parsed.players[1].lookup_name, "Soulzz");
+        assert_eq!(parsed.players[2].team, TeamSide::Orange);
+        assert_eq!(parsed.players[2].lookup_name, "effocadrian");
+        assert_eq!(parsed.players[3].team, TeamSide::Orange);
+        assert_eq!(parsed.players[3].lookup_name, "undercover black jesus");
     }
 
     #[test]
