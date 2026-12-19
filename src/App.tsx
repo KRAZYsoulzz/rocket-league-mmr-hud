@@ -24,6 +24,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   opacity: 0.96,
   hudScaleMode: 'auto',
   hudScale: 1.0,
+  hudOffsetX: 0,
+  hudOffsetY: 0,
   showPeak: true,
   showDivision: true,
   showBoost: true,
@@ -135,7 +137,13 @@ export default function App() {
           if (typeof p.scale !== 'number' || p.scale < 0.5 || p.scale > 1.3) return;
           setSettings((prev) => {
             if (!p.forced && prev.hudScaleMode !== 'auto') return prev;
-            const next = { ...prev, hudScale: p.scale };
+            const next: AppSettings = {
+              ...prev,
+              hudScaleMode: 'auto',
+              hudScale: p.scale,
+              hudOffsetX: 0,
+              hudOffsetY: 0,
+            };
             void bridge.saveState(next);
             return next;
           });
@@ -244,7 +252,12 @@ export default function App() {
   const handleDetectHudScale = async () => {
     const res = await bridge.detectHudScale(settings.monitorIndex);
     if (res?.ok && typeof res.scale === 'number') {
-      updateSettings({ hudScaleMode: 'auto', hudScale: res.scale });
+      updateSettings({
+        hudScaleMode: 'auto',
+        hudScale: res.scale,
+        hudOffsetX: 0,
+        hudOffsetY: 0,
+      });
     }
   };
 
@@ -331,47 +344,67 @@ export default function App() {
   }
 
   return (
-    <BreakdownDeck
-      inDesktop={inDesktop}
-      deckTab={deckTab}
-      setDeckTab={setDeckTab}
-      settings={settings}
-      updateSettings={updateSettings}
-      snapshot={snapshot}
-      session={session}
-      telemetry={telemetry}
-      localPlayerMmr={localPlayerMmr}
-      ocrStatus={ocrStatus}
-      monitors={monitors}
-      activePlaylist={activePlaylist}
-      selectedPlayer={selectedPlayer}
-      setSelectedPlayer={setSelectedPlayer}
-      clickThrough={clickThrough}
-      onToggleClickThrough={() => {
-        const next = !clickThrough;
-        setClickThrough(next);
-        void bridge.setClickThrough(next);
-      }}
-      onBackToHud={backToHud}
-      onMinimize={() => void bridge.minimize()}
-      onClose={() => void bridge.close()}
-      onAdjustRecord={(pl, dw, dl) => void handleAdjustRecord(pl, dw, dl)}
-      onResetSession={() => void handleResetSession()}
-      onClearCache={() => void bridge.clearCache()}
-      onForceScan={() => void bridge.triggerScan(settings.monitorIndex)}
-      onDetectHudScale={() => void handleDetectHudScale()}
-      onOpenExternal={(url) => void bridge.openExternal(url)}
-      appVersion={appVersion}
-      updaterStatus={updaterStatus}
-      onCheckUpdates={() => void bridge.checkForUpdates()}
-      onInstallUpdate={() => void bridge.installUpdate()}
-      lookupInput={lookupInput}
-      setLookupInput={setLookupInput}
-      lookupPlatform={lookupPlatform}
-      setLookupPlatform={setLookupPlatform}
-      lookupLoading={lookupLoading}
-      lookupResult={lookupResult}
-      onManualLookup={(q, p) => void handleManualLookup(q, p)}
-    />
+    <div className="relative w-screen h-screen overflow-hidden">
+      {/* Keep live HUD wings & session card visible at top while adjusting HUD Scale / Opacity in F10 Deck */}
+      <div className="pointer-events-none">
+        <HudWings
+          inDesktop={inDesktop}
+          settings={settings}
+          snapshot={snapshot}
+          boostByPid={boostByPid}
+          session={session}
+          telemetry={telemetry}
+          activePlaylist={activePlaylist}
+          scanning={scanning}
+          clickThrough={true}
+          onOpenDeck={openDeck}
+        />
+      </div>
+
+      <div className="fixed inset-0 z-20 flex items-center justify-center pt-[108px] pb-6 px-4 pointer-events-none">
+        <BreakdownDeck
+          inDesktop={inDesktop}
+          deckTab={deckTab}
+          setDeckTab={setDeckTab}
+          settings={settings}
+          updateSettings={updateSettings}
+          snapshot={snapshot}
+          session={session}
+          telemetry={telemetry}
+          localPlayerMmr={localPlayerMmr}
+          ocrStatus={ocrStatus}
+          monitors={monitors}
+          activePlaylist={activePlaylist}
+          selectedPlayer={selectedPlayer}
+          setSelectedPlayer={setSelectedPlayer}
+          clickThrough={clickThrough}
+          onToggleClickThrough={() => {
+            const next = !clickThrough;
+            setClickThrough(next);
+            void bridge.setClickThrough(next);
+          }}
+          onBackToHud={backToHud}
+          onMinimize={() => void bridge.minimize()}
+          onClose={() => void bridge.close()}
+          onAdjustRecord={(pl, dw, dl) => void handleAdjustRecord(pl, dw, dl)}
+          onResetSession={() => void handleResetSession()}
+          onClearCache={() => void bridge.clearCache()}
+          onForceScan={() => void bridge.triggerScan(settings.monitorIndex)}
+          onDetectHudScale={() => void handleDetectHudScale()}
+          onOpenExternal={(url) => void bridge.openExternal(url)}
+          appVersion={appVersion}
+          updaterStatus={updaterStatus}
+          onCheckUpdates={() => void bridge.checkForUpdates()}
+          onInstallUpdate={() => void bridge.installUpdate()}
+          lookupInput={lookupInput}
+          setLookupInput={setLookupInput}
+          lookupPlatform={lookupPlatform}
+          setLookupPlatform={setLookupPlatform}
+          lookupLoading={lookupLoading}
+          lookupResult={lookupResult}
+          onManualLookup={(q, p) => void handleManualLookup(q, p)}
+        />
+      </div>
+    </div>
   );
 }

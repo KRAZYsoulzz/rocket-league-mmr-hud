@@ -174,6 +174,8 @@ export function HudWings({
 
   const statsConnected = telemetry?.statsApi?.connected ?? false;
   const hudScale = Math.min(1.3, Math.max(0.5, settings.hudScale ?? 1.0));
+  const hudOffsetX = Math.min(120, Math.max(-120, settings.hudOffsetX ?? 0));
+  const hudOffsetY = Math.min(80, Math.max(-40, settings.hudOffsetY ?? 0));
   // Pixel-verified against real Rocket League frames (75%–100% Interface Scale on 16:9):
   // - Top-inner corner sits at 10.10vw * hudScale; skewX(±6.5deg) shifts bottom-inner inward to ~9.60vw * hudScale (2–3px parallel outside score box)
   // - Top-outer corner sits at 0.36vw * hudScale from top edge
@@ -196,9 +198,9 @@ export function HudWings({
             className="rl-wing-left absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[460px]"
             style={{
               ...leftStyle.container,
-              top: `${topOffsetVw}vw`,
+              top: `calc(${topOffsetVw}vw + ${hudOffsetY}px)`,
               minHeight: '4.40vw',
-              right: `calc(50% + ${halfGapVw}vw)`,
+              right: `calc(50% + ${halfGapVw}vw + ${hudOffsetX}px)`,
               transform: `scale(${hudScale}) skewX(6.5deg)`,
               transformOrigin: 'top right',
             }}
@@ -231,9 +233,9 @@ export function HudWings({
             className="rl-wing-right absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[460px]"
             style={{
               ...rightStyle.container,
-              top: `${topOffsetVw}vw`,
+              top: `calc(${topOffsetVw}vw + ${hudOffsetY}px)`,
               minHeight: '4.40vw',
-              left: `calc(50% + ${halfGapVw}vw)`,
+              left: `calc(50% + ${halfGapVw}vw + ${hudOffsetX}px)`,
               transform: `scale(${hudScale}) skewX(-6.5deg)`,
               transformOrigin: 'top left',
             }}

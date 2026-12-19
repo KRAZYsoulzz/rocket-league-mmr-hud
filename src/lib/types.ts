@@ -88,6 +88,10 @@ export interface AppSettings {
   hudScaleMode: 'auto' | 'manual';
   /** Rocket League Interface Scale (0.50 .. 1.30, e.g. 0.77 for 77%) */
   hudScale: number;
+  /** Manual horizontal wing gap offset in px (-120 .. +120; positive = outward from score bug) */
+  hudOffsetX: number;
+  /** Manual vertical wing offset in px (-40 .. +80; positive = down) */
+  hudOffsetY: number;
   showPeak: boolean;
   showDivision: boolean;
   showBoost: boolean;

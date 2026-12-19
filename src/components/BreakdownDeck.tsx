@@ -268,12 +268,7 @@ export function BreakdownDeck({
   );
 
   return (
-    <div
-      className={`w-screen h-screen flex items-center justify-center ${
-        !inDesktop ? 'bg-[#05080f]/95 p-4' : 'bg-transparent'
-      }`}
-    >
-      <div className="w-full h-full max-w-[780px] max-h-[620px] flex flex-col bg-[#070b12] text-slate-100 rounded-2xl border border-white/15 overflow-hidden shadow-2xl">
+    <div className="pointer-events-auto w-full h-full max-w-[780px] max-h-[620px] flex flex-col bg-[#070b12]/96 text-slate-100 rounded-2xl border border-white/15 overflow-hidden shadow-2xl">
         {/* Header */}
         <header className="hud-banner-bg drag-region shrink-0 px-4 py-3 border-b border-white/10 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -1175,57 +1170,117 @@ export function BreakdownDeck({
                     </select>
                   </div>
 
-                  <div className="flex flex-col gap-1.5 p-2.5 rounded-lg bg-white/[0.03] border border-white/10">
+                  <div className="flex flex-col gap-2 p-2.5 rounded-lg bg-white/[0.03] border border-white/10">
                     <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-semibold text-slate-200">
-                        RL HUD Scale
-                        {settings.hudScaleMode === 'auto' && (
-                          <span className="ml-1.5 text-[9px] uppercase px-1.5 py-px rounded bg-emerald-500/20 text-emerald-300 font-bold">
-                            Auto
-                          </span>
-                        )}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-mono-num text-sky-300 font-bold">
-                          {Math.round((settings.hudScale ?? 0.85) * 100)}%
+                      <span className="font-semibold text-slate-200 inline-flex items-center gap-1.5">
+                        HUD Alignment
+                        <span
+                          className={`text-[9px] uppercase px-1.5 py-px rounded font-bold ${
+                            settings.hudScaleMode === 'auto'
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-amber-500/20 text-amber-200'
+                          }`}
+                        >
+                          {settings.hudScaleMode === 'auto' ? 'Auto' : 'Manual'}
                         </span>
+                      </span>
+                      <div className="flex items-center gap-1">
                         <button
                           type="button"
                           onClick={onDetectHudScale}
-                          title="Measure Rocket League's in-game score bug right now"
+                          title="Measure Rocket League's score bug right now (F9)"
                           className="px-1.5 py-0.5 rounded border border-sky-400/35 bg-sky-500/15 hover:bg-sky-500/25 text-[9.5px] font-semibold text-sky-200 transition"
                         >
                           Auto-Detect
                         </button>
+                        {((settings.hudOffsetX ?? 0) !== 0 || (settings.hudOffsetY ?? 0) !== 0) && (
+                          <button
+                            type="button"
+                            onClick={() => updateSettings({ hudOffsetX: 0, hudOffsetY: 0 })}
+                            title="Reset X/Y offsets to 0px"
+                            className="px-1.5 py-0.5 rounded border border-white/15 bg-white/5 hover:bg-white/10 text-[9.5px] font-semibold text-slate-300 transition"
+                          >
+                            Reset X/Y
+                          </button>
+                        )}
                       </div>
                     </div>
-                    <input
-                      type="range"
-                      min={0.5}
-                      max={1.3}
-                      step={0.01}
-                      value={settings.hudScale ?? 0.85}
-                      onChange={(e) =>
-                        updateSettings({
-                          hudScaleMode: 'manual',
-                          hudScale: Number(e.target.value),
-                        })
-                      }
-                      className="w-full accent-sky-400"
-                    />
-                    <div className="flex items-center justify-between text-[9.5px] text-slate-400">
-                      <span>Matches RL Interface Scale (50%–130%)</span>
-                      <button
-                        type="button"
-                        onClick={() =>
+
+                    <div className="flex flex-col gap-0.5">
+                      <div className="flex items-center justify-between text-[10px]">
+                        <span className="text-slate-300 font-medium">Size</span>
+                        <span className="font-mono-num text-sky-300 font-bold">
+                          {Math.round((settings.hudScale ?? 1.0) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={1.3}
+                        step={0.01}
+                        value={settings.hudScale ?? 1.0}
+                        onChange={(e) =>
                           updateSettings({
-                            hudScaleMode: settings.hudScaleMode === 'auto' ? 'manual' : 'auto',
+                            hudScaleMode: 'manual',
+                            hudScale: Number(e.target.value),
                           })
                         }
-                        className="text-sky-300 hover:underline font-semibold"
-                      >
-                        {settings.hudScaleMode === 'auto' ? 'Lock Manual' : 'Enable Auto'}
-                      </button>
+                        className="w-full accent-sky-400"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div className="flex flex-col gap-0.5">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="text-slate-300 font-medium">X Position</span>
+                          <span className="font-mono-num text-sky-300 font-bold">
+                            {(settings.hudOffsetX ?? 0) > 0
+                              ? `+${settings.hudOffsetX}`
+                              : (settings.hudOffsetX ?? 0)}
+                            px
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-120}
+                          max={120}
+                          step={1}
+                          value={settings.hudOffsetX ?? 0}
+                          onChange={(e) =>
+                            updateSettings({
+                              hudScaleMode: 'manual',
+                              hudOffsetX: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-sky-400"
+                        />
+                      </div>
+
+                      <div className="flex flex-col gap-0.5">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="text-slate-300 font-medium">Y Position</span>
+                          <span className="font-mono-num text-sky-300 font-bold">
+                            {(settings.hudOffsetY ?? 0) > 0
+                              ? `+${settings.hudOffsetY}`
+                              : (settings.hudOffsetY ?? 0)}
+                            px
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-40}
+                          max={80}
+                          step={1}
+                          value={settings.hudOffsetY ?? 0}
+                          onChange={(e) =>
+                            updateSettings({
+                              hudScaleMode: 'manual',
+                              hudOffsetY: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-sky-400"
+                        />
+                      </div>
                     </div>
                   </div>
 
@@ -1452,7 +1507,6 @@ export function BreakdownDeck({
             F10 Toggle · F8 Lock · F9 Realign · Esc Close
           </span>
         </footer>
-      </div>
     </div>
   );
 }

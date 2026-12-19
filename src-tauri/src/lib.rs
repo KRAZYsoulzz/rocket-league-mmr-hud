@@ -25,9 +25,8 @@ use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 use watcher::{ScoreboardSnapshot, SystemTelemetryStatus, WatcherController};
 use window_mgr::{
-    apply_rounded_corners, apply_rounded_corners_for_size, set_window_click_through,
-    set_window_non_activating, set_window_opacity, set_window_topmost, show_window_no_activate,
-    HudMode, WindowManagerState,
+    apply_rounded_corners, set_window_click_through, set_window_non_activating,
+    set_window_opacity, set_window_topmost, show_window_no_activate, HudMode, WindowManagerState,
 };
 
 pub struct AppState {
@@ -66,16 +65,17 @@ pub(crate) fn apply_overlay_geometry(app: &AppHandle, mode: &str, monitor_index:
     let scale = mon.scale_factor.max(1.0);
 
     if mode == "deck" {
-        let deck_w = ((780.0 * scale).round() as i32).min(mon.work_width - 32);
-        let deck_h = ((620.0 * scale).round() as i32).min(mon.work_height - 32);
-        let x = mon.work_x + ((mon.work_width - deck_w) / 2);
-        let y = mon.work_y + ((mon.work_height - deck_h) / 2);
+        // Span the full monitor transparently so the live top-bar HUD wings remain visible
+        // right over Rocket League's score bug while adjusting HUD Scale / Opacity in Settings!
+        let full_w = mon.width.max(780) as u32;
+        let full_h = mon.height.max(620) as u32;
 
+        apply_rounded_corners(&win, true, 0);
         set_window_non_activating(&win, false);
         let _ = win.set_ignore_cursor_events(false);
-        let _ = win.set_size(PhysicalSize::new(deck_w.max(420) as u32, deck_h.max(460) as u32));
-        let _ = win.set_position(PhysicalPosition::new(x, y));
-        apply_rounded_corners_for_size(&win, deck_w.max(420), deck_h.max(460), 16);
+        set_window_click_through(&win, false);
+        let _ = win.set_size(PhysicalSize::new(full_w, full_h));
+        let _ = win.set_position(PhysicalPosition::new(mon.x, mon.y));
         set_window_topmost(&win, true);
         let _ = win.show();
         let _ = win.set_focus();
@@ -729,20 +729,7 @@ pub fn run() {
                 apply_overlay_geometry(&handle, "hud", initial_monitor);
 
                 let app_for_ev = handle.clone();
-                let win_for_ev = main_win.clone();
                 main_win.on_window_event(move |ev| match ev {
-                    tauri::WindowEvent::Resized(size) => {
-                        let st_handle = app_for_ev.state::<AppState>();
-                        let mode = st_handle.win_mgr.lock().unwrap_or_else(|e| e.into_inner()).mode;
-                        if matches!(mode, HudMode::Deck) && size.width > 0 && size.height > 0 {
-                            apply_rounded_corners_for_size(
-                                &win_for_ev,
-                                size.width as i32,
-                                size.height as i32,
-                                16,
-                            );
-                        }
-                    }
                     tauri::WindowEvent::CloseRequested { .. } => {
                         storage::flush_pending_bounds();
                         let st_handle = app_for_ev.state::<AppState>();
