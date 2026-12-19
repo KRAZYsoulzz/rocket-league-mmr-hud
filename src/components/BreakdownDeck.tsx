@@ -77,6 +77,7 @@ interface BreakdownDeckProps {
   onResetSession: () => void;
   onClearCache: () => void;
   onForceScan: () => void;
+  onDetectHudScale: () => void;
   onOpenExternal: (url: string) => void;
   appVersion: string;
   updaterStatus: UpdaterStatus;
@@ -115,6 +116,7 @@ export function BreakdownDeck({
   onResetSession,
   onClearCache,
   onForceScan,
+  onDetectHudScale,
   onOpenExternal,
   appVersion,
   updaterStatus,
@@ -1137,6 +1139,60 @@ export function BreakdownDeck({
                         </option>
                       ))}
                     </select>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5 p-2.5 rounded-lg bg-white/[0.03] border border-white/10">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-semibold text-slate-200">
+                        RL HUD Scale
+                        {settings.hudScaleMode === 'auto' && (
+                          <span className="ml-1.5 text-[9px] uppercase px-1.5 py-px rounded bg-emerald-500/20 text-emerald-300 font-bold">
+                            Auto
+                          </span>
+                        )}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono-num text-sky-300 font-bold">
+                          {Math.round((settings.hudScale ?? 0.85) * 100)}%
+                        </span>
+                        <button
+                          type="button"
+                          onClick={onDetectHudScale}
+                          title="Measure Rocket League's in-game score bug right now"
+                          className="px-1.5 py-0.5 rounded border border-sky-400/35 bg-sky-500/15 hover:bg-sky-500/25 text-[9.5px] font-semibold text-sky-200 transition"
+                        >
+                          Auto-Detect
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={1.3}
+                      step={0.01}
+                      value={settings.hudScale ?? 0.85}
+                      onChange={(e) =>
+                        updateSettings({
+                          hudScaleMode: 'manual',
+                          hudScale: Number(e.target.value),
+                        })
+                      }
+                      className="w-full accent-sky-400"
+                    />
+                    <div className="flex items-center justify-between text-[9.5px] text-slate-400">
+                      <span>Matches RL Interface Scale (50%–130%)</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateSettings({
+                            hudScaleMode: settings.hudScaleMode === 'auto' ? 'manual' : 'auto',
+                          })
+                        }
+                        className="text-sky-300 hover:underline font-semibold"
+                      >
+                        {settings.hudScaleMode === 'auto' ? 'Lock Manual' : 'Enable Auto'}
+                      </button>
+                    </div>
                   </div>
 
                   <div className="flex flex-col gap-1 p-2.5 rounded-lg bg-white/[0.03] border border-white/10">

@@ -263,6 +263,16 @@ fn rl_set_auto_scan(
 }
 
 #[tauri::command]
+fn rl_detect_hud_scale(
+    app: AppHandle,
+    app_state: State<'_, AppState>,
+    monitor_index: i32,
+) -> Value {
+    let scale = app_state.watcher.detect_hud_scale_now(&app, monitor_index);
+    json!({ "ok": scale.is_some(), "scale": scale })
+}
+
+#[tauri::command]
 fn rl_trigger_scan(app_state: State<'_, AppState>, monitor_index: i32) -> Value {
     app_state.watcher.reset_lobby_memory();
     app_state.watcher.trigger_manual_scan(monitor_index);
@@ -778,6 +788,7 @@ pub fn run() {
             rl_get_system_status,
             rl_get_snapshot,
             rl_set_auto_scan,
+            rl_detect_hud_scale,
             rl_trigger_scan,
             rl_set_api_key,
             rl_set_mmr_server,

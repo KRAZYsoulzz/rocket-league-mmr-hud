@@ -916,6 +916,174 @@ pub fn parse_scoreboard_ocr(
     })
 }
 
+/// Automatically measures Rocket League's in-game HUD/Interface Scale (0.50 .. 1.30) from the
+/// top-center score bug `[leftScore | clock | rightScore]` inside a full frame or top-edge strip.
+///
+/// Uses strict symmetry (`<= 1.5%` screen width) and Rocket League's constant `total / clock`
+/// score-bug ratio (~1.98) so sky/arena backgrounds never produce false positives.
+pub fn detect_rl_hud_scale_strip(
+    rgba: &[u8],
+    width: usize,
+    full_height: usize,
+    strip_height: usize,
+) -> Option<f32> {
+    if width < 640 || full_height < 360 || strip_height < 16 {
+        return None;
+    }
+    if rgba.len() < width * strip_height * 4 {
+        return None;
+    }
+
+    let cx = width / 2;
+    let y0 = ((full_height as f32) * 0.010).round().max(2.0) as usize;
+    let y1 = (((full_height as f32) * 0.032).round().max(5.0) as usize).min(strip_height);
+    if y1 <= y0 + 1 {
+        return None;
+    }
+
+    let col_rgb = |x: usize, row_start: usize, row_end: usize| -> (f32, f32, f32, f32, f32) {
+        let mut rs = 0.0f32;
+        let mut gs = 0.0f32;
+        let mut bs = 0.0f32;
+        let mut count = 0.0f32;
+        for y in row_start..row_end {
+            let idx = (y * width + x) * 4;
+            rs += rgba[idx] as f32;
+            gs += rgba[idx + 1] as f32;
+            bs += rgba[idx + 2] as f32;
+            count += 1.0;
+        }
+        if count <= 0.0 {
+            return (0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let mr = rs / count;
+        let mg = gs / count;
+        let mb = bs / count;
+        let luma = 0.299 * mr + 0.587 * mg + 0.114 * mb;
+        let sat = mr.max(mg).max(mb) - mr.min(mg).min(mb);
+        (mr, mg, mb, luma, sat)
+    };
+
+    let color_dist = |a: (f32, f32, f32), b: (f32, f32, f32)| -> f32 {
+        let dr = a.0 - b.0;
+        let dg = a.1 - b.1;
+        let db = a.2 - b.2;
+        (dr * dr + dg * dg + db * db).sqrt()
+    };
+
+    // Walk outward past the center clock digits ("5:00") to locate left/right score-box inner edges
+    let start_off = ((width as f32) * 0.032) as usize;
+    let min_x = ((width as f32) * 0.34) as usize;
+    let max_x = ((width as f32) * 0.66) as usize;
+    let is_score_box = |c: (f32, f32, f32, f32, f32)| -> bool { c.3 > 95.0 || c.4 > 42.0 };
+
+    let mut left_in: Option<usize> = None;
+    let mut run = 0usize;
+    if cx > start_off + min_x {
+        for x in (min_x..=(cx - start_off)).rev() {
+            if is_score_box(col_rgb(x, y0, y1)) {
+                run += 1;
+                if run >= 6 {
+                    left_in = Some(x + 5);
+                    break;
+                }
+            } else {
+                run = 0;
+            }
+        }
+    }
+
+    let mut right_in: Option<usize> = None;
+    run = 0;
+    for x in (cx + start_off)..max_x.min(width) {
+        if is_score_box(col_rgb(x, y0, y1)) {
+            run += 1;
+            if run >= 6 {
+                right_in = Some(x.saturating_sub(5));
+                break;
+            }
+        } else {
+            run = 0;
+        }
+    }
+
+    let (li, ri) = (left_in?, right_in?);
+    if ri <= li + 24 {
+        return None;
+    }
+
+    let clock_w = (ri - li) as f32;
+    let bug_cx = (li + ri) as f32 * 0.5;
+
+    // Sample score-box color along the top margin (above the score digit) to find clean outer edges
+    let ty0 = ((full_height as f32) * 0.006).round().max(1.0) as usize;
+    let ty1 = (((full_height as f32) * 0.016).round().max(3.0) as usize).min(strip_height);
+    if ty1 <= ty0 {
+        return None;
+    }
+
+    let step = ((clock_w * 0.12) as usize).max(5);
+    if li <= step || ri + step >= width {
+        return None;
+    }
+    let lr = col_rgb(li - step, ty0, ty1);
+    let rr = col_rgb(ri + step, ty0, ty1);
+    let left_ref = (lr.0, lr.1, lr.2);
+    let right_ref = (rr.0, rr.1, rr.2);
+
+    let outer_min = ((width as f32) * 0.26) as usize;
+    let outer_max = ((width as f32) * 0.74) as usize;
+
+    let mut left_out = li;
+    let mut miss = 0usize;
+    for x in (outer_min..=(li - step)).rev() {
+        let c = col_rgb(x, ty0, ty1);
+        if color_dist((c.0, c.1, c.2), left_ref) < 65.0 {
+            left_out = x;
+            miss = 0;
+        } else {
+            miss += 1;
+            if miss >= 5 {
+                break;
+            }
+        }
+    }
+
+    let mut right_out = ri;
+    miss = 0;
+    for x in (ri + step)..outer_max.min(width) {
+        let c = col_rgb(x, ty0, ty1);
+        if color_dist((c.0, c.1, c.2), right_ref) < 65.0 {
+            right_out = x;
+            miss = 0;
+        } else {
+            miss += 1;
+            if miss >= 5 {
+                break;
+            }
+        }
+    }
+
+    let total_w = right_out.saturating_sub(left_out) as f32;
+    let ratio = total_w / clock_w;
+    let sym_err = ((bug_cx - left_out as f32) - (right_out as f32 - bug_cx)).abs() / width as f32;
+    if !(1.70..=2.35).contains(&ratio) || sym_err > 0.015 {
+        return None;
+    }
+
+    // At 100% RL Interface Scale, the score-bug width is ~33.8% of viewport height
+    let raw_scale = (total_w / full_height as f32) / 0.338;
+    if !(0.45..=1.35).contains(&raw_scale) {
+        return None;
+    }
+    let clamped = raw_scale.clamp(0.50, 1.30);
+    Some((clamped * 100.0).round() / 100.0)
+}
+
+pub fn detect_rl_hud_scale(rgba: &[u8], width: usize, height: usize) -> Option<f32> {
+    detect_rl_hud_scale_strip(rgba, width, height, height)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1083,5 +1251,19 @@ mod tests {
         assert!(l.starts_with('#') && l.len() == 7);
         assert!(r.starts_with('#') && r.len() == 7);
         assert_ne!(l, r);
+    }
+
+    #[test]
+    fn detects_rl_hud_scale_from_real_rl_match_screenshot() {
+        let img_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../public/art/rl-match-preview.jpg");
+        if !img_path.exists() {
+            return;
+        }
+        let img = image::open(&img_path).expect("open rl-match-preview.jpg").to_rgba8();
+        let scale = detect_rl_hud_scale(img.as_raw(), img.width() as usize, img.height() as usize)
+            .expect("expected detected RL HUD scale");
+        println!("REAL RL HUD SCALE DETECTED: {scale:.2}");
+        assert!((0.72..=0.82).contains(&scale), "unexpected scale {scale}");
     }
 }

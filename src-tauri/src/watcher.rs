@@ -9,8 +9,9 @@ use crate::mmr::{
 };
 use crate::ocr::{detect_rgba, get_status};
 use crate::scoreboard::{
-    crop_rgba_norm, detect_match_result, parse_ingame_scoreboard_crop, parse_right_lobby_panel,
-    sample_score_box_club_colors, split_clan_tag, ParsedScoreboard, PlaylistKey, TeamSide,
+    crop_rgba_norm, detect_match_result, detect_rl_hud_scale_strip, parse_ingame_scoreboard_crop,
+    parse_right_lobby_panel, sample_score_box_club_colors, split_clan_tag, ParsedScoreboard,
+    PlaylistKey, TeamSide,
 };
 use crate::session::{
     load_session, record_match_result_detailed, MatchPlayerStats, SessionState,
@@ -84,6 +85,8 @@ pub struct SystemTelemetryStatus {
     pub active_source: String, // "stats_api" | "visual_ocr" | "idle"
     pub rl_running: bool,
     pub rl_monitor_label: String,
+    #[serde(default)]
+    pub detected_hud_scale: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,6 +121,8 @@ struct WatcherConfig {
     active_source: String,
     rl_running: bool,
     rl_monitor_label: String,
+    detected_hud_scale: Option<f32>,
+    hud_scale_calibrated_guid: Option<String>,
 }
 
 impl Default for WatcherConfig {
@@ -158,6 +163,8 @@ impl Default for WatcherConfig {
             active_source: "idle".into(),
             rl_running: false,
             rl_monitor_label: String::new(),
+            detected_hud_scale: None,
+            hud_scale_calibrated_guid: None,
         }
     }
 }
@@ -300,6 +307,25 @@ impl WatcherController {
             .clone()
     }
 
+    pub fn detect_hud_scale_now(&self, app: &AppHandle, monitor_index: i32) -> Option<f32> {
+        let mon = resolve_monitor(monitor_index);
+        let strip_h = (((mon.height as f32) * 0.07).round().max(48.0) as i32).min(mon.height);
+        let rgba = capture_rect_rgba(mon.x, mon.y, mon.width, strip_h)?;
+        let scale = detect_rl_hud_scale_strip(
+            &rgba,
+            mon.width as usize,
+            mon.height as usize,
+            strip_h as usize,
+        )?;
+        {
+            let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            cfg.detected_hud_scale = Some(scale);
+        }
+        let _ = app.emit("rl:hud-scale-detected", json!({ "scale": scale }));
+        emit_system_status(app, &self.config);
+        Some(scale)
+    }
+
     pub fn system_status(&self) -> SystemTelemetryStatus {
         let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
         SystemTelemetryStatus {
@@ -309,6 +335,7 @@ impl WatcherController {
             active_source: cfg.active_source.clone(),
             rl_running: cfg.rl_running,
             rl_monitor_label: cfg.rl_monitor_label.clone(),
+            detected_hud_scale: cfg.detected_hud_scale,
         }
     }
 
@@ -324,6 +351,7 @@ impl WatcherController {
             let config = self.config.clone();
             let session = self.session.clone();
             let stats_in_match = self.stats_in_match.clone();
+            let monitor_index = self.monitor_index.clone();
             let app_stats = app.clone();
 
             let port = std::env::var("RL_STATS_API_PORT")
@@ -347,7 +375,14 @@ impl WatcherController {
                         None,
                     );
                     run_stats_api_loop(port, running, move |event| {
-                        handle_stats_event(&app_stats, &config, &session, &stats_in_match, event);
+                        handle_stats_event(
+                            &app_stats,
+                            &config,
+                            &session,
+                            &stats_in_match,
+                            &monitor_index,
+                            event,
+                        );
                     });
                 })
                 .ok();
@@ -668,6 +703,7 @@ fn emit_system_status(app: &AppHandle, config: &Arc<Mutex<WatcherConfig>>) {
         active_source: cfg.active_source.clone(),
         rl_running: cfg.rl_running,
         rl_monitor_label: cfg.rl_monitor_label.clone(),
+        detected_hud_scale: cfg.detected_hud_scale,
     };
     drop(cfg);
     let _ = app.emit("rl:system-status", status);
@@ -678,6 +714,7 @@ fn handle_stats_event(
     config: &Arc<Mutex<WatcherConfig>>,
     session: &Arc<Mutex<SessionState>>,
     stats_in_match: &Arc<AtomicBool>,
+    monitor_index: &Arc<AtomicI32>,
     event: StatsEvent,
 ) {
     match event {
@@ -789,7 +826,7 @@ fn handle_stats_event(
             emit_system_status(app, config);
         }
         StatsEvent::UpdateState(state) => {
-            process_stats_update_state(app, config, stats_in_match, state);
+            process_stats_update_state(app, config, stats_in_match, monitor_index, state);
         }
     }
 }
@@ -798,6 +835,7 @@ fn process_stats_update_state(
     app: &AppHandle,
     config: &Arc<Mutex<WatcherConfig>>,
     stats_in_match: &Arc<AtomicBool>,
+    monitor_index: &Arc<AtomicI32>,
     state: LiveMatchState,
 ) {
     // Ignore practice/training/offline/workshop completely
@@ -886,6 +924,47 @@ fn process_stats_update_state(
             cfg.active_player_stats.clear();
             cfg.last_boost_payload.clear();
             cfg.active_match_guid = Some(guid_key.clone());
+        }
+
+        // One-shot score-bug HUD scale auto-calibration once per match when gameplay is active
+        let should_calibrate_hud = state.time_seconds > 0
+            && !state.is_replay
+            && cfg.hud_scale_calibrated_guid.as_deref() != Some(guid_key.as_str());
+        if should_calibrate_hud {
+            cfg.hud_scale_calibrated_guid = Some(guid_key.clone());
+            let app_c = app.clone();
+            let cfg_c = config.clone();
+            let mon_idx = monitor_index.load(Ordering::Relaxed);
+            std::thread::Builder::new()
+                .name("rl-hud-scale-cal".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    let mon = resolve_monitor(mon_idx);
+                    let strip_h =
+                        (((mon.height as f32) * 0.07).round().max(48.0) as i32).min(mon.height);
+                    if let Some(rgba) = capture_rect_rgba(mon.x, mon.y, mon.width, strip_h) {
+                        if let Some(scale) = detect_rl_hud_scale_strip(
+                            &rgba,
+                            mon.width as usize,
+                            mon.height as usize,
+                            strip_h as usize,
+                        ) {
+                            {
+                                let mut c = cfg_c.lock().unwrap_or_else(|e| e.into_inner());
+                                c.detected_hud_scale = Some(scale);
+                            }
+                            append_diag_log(
+                                "info",
+                                "hud_scale",
+                                &format!("Auto-calibrated RL HUD scale to {}%", (scale * 100.0).round() as i32),
+                                None,
+                            );
+                            let _ = app_c.emit("rl:hud-scale-detected", json!({ "scale": scale }));
+                            emit_system_status(&app_c, &cfg_c);
+                        }
+                    }
+                })
+                .ok();
         }
         cfg.active_my_team_num = my_team_num;
         cfg.active_playlist_id = state.playlist_id;

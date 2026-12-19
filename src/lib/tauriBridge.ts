@@ -48,6 +48,8 @@ export const bridge = {
     }),
   triggerScan: (monitorIndex: number) =>
     invokeSafe<{ ok: boolean }>('rl_trigger_scan', { monitorIndex }),
+  detectHudScale: (monitorIndex: number) =>
+    invokeSafe<{ ok: boolean; scale?: number | null }>('rl_detect_hud_scale', { monitorIndex }),
   setApiKey: (apiKey: string | null) => invokeSafe<{ ok: boolean }>('rl_set_api_key', { apiKey }),
   setMmrServer: (baseUrl: string | null) =>
     invokeSafe<{ ok: boolean }>('rl_set_mmr_server', { baseUrl }),

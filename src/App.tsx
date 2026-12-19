@@ -22,6 +22,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   mmrApiBase: 'https://mmr.kmdw.dev',
   rapidApiKey: '',
   opacity: 0.96,
+  hudScaleMode: 'auto',
+  hudScale: 0.85,
   showPeak: true,
   showDivision: true,
   showBoost: true,
@@ -129,6 +131,15 @@ export default function App() {
           setBoostByPid(b.players ?? {}),
         ),
         listenSafe<SystemTelemetryStatus>('rl:system-status', (t) => setTelemetry(t)),
+        listenSafe<{ scale: number }>('rl:hud-scale-detected', (p) => {
+          if (typeof p.scale !== 'number' || p.scale < 0.5 || p.scale > 1.3) return;
+          setSettings((prev) => {
+            if (prev.hudScaleMode !== 'auto') return prev;
+            const next = { ...prev, hudScale: p.scale };
+            void bridge.saveState(next);
+            return next;
+          });
+        }),
         listenSafe<{ scanning: boolean }>('rl:scan-state', (p) => setScanning(p.scanning)),
         listenSafe<{ note: string }>('rl:scan-note', (p) =>
           setSnapshot((prev) => ({ ...prev, statusNote: p.note })),
@@ -228,6 +239,13 @@ export default function App() {
       }
       return next;
     });
+  };
+
+  const handleDetectHudScale = async () => {
+    const res = await bridge.detectHudScale(settings.monitorIndex);
+    if (res?.ok && typeof res.scale === 'number') {
+      updateSettings({ hudScaleMode: 'auto', hudScale: res.scale });
+    }
   };
 
   const openDeck = (tab: DeckTab = 'playlists') => {
@@ -341,6 +359,7 @@ export default function App() {
       onResetSession={() => void handleResetSession()}
       onClearCache={() => void bridge.clearCache()}
       onForceScan={() => void bridge.triggerScan(settings.monitorIndex)}
+      onDetectHudScale={() => void handleDetectHudScale()}
       onOpenExternal={(url) => void bridge.openExternal(url)}
       appVersion={appVersion}
       updaterStatus={updaterStatus}

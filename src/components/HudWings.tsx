@@ -163,6 +163,10 @@ export function HudWings({
   };
 
   const statsConnected = telemetry?.statsApi?.connected ?? false;
+  const hudScale = Math.min(1.3, Math.max(0.5, settings.hudScale ?? 0.85));
+  // Rocket League scales its top-center score bug linearly by Interface Scale relative to viewport height (~33.8vh wide at 100%, i.e. 16.9vh per side)
+  const halfGapVh = +(17.4 * hudScale).toFixed(2);
+  const topOffsetPx = Math.max(3, Math.round(5 * hudScale));
 
   return (
     <div
@@ -171,16 +175,19 @@ export function HudWings({
       }`}
       style={{ opacity: settings.opacity }}
     >
-      {/* Center-flanking Rocket League Team MMR Wings (calibrated strictly outside [score | 5:00 | score]) */}
+      {/* Center-flanking Rocket League Team MMR Wings (each independently anchored to 50% ± halfGapVh so differing name lengths NEVER shift alignment) */}
       {hasLobby && (
-        <div
-          className="absolute top-[5px] left-1/2 -translate-x-1/2 flex items-start pointer-events-none"
-          style={{ gap: 'clamp(268px, 16.8vw, 442px)' }}
-        >
+        <>
           {/* LEFT WING: My Team */}
           <div
-            className="rl-wing-left pl-3.5 pr-4 py-1.5 min-w-[260px] max-w-[440px]"
-            style={leftStyle.container}
+            className="rl-wing-left absolute pointer-events-none pl-3.5 pr-4 py-1.5 min-w-[260px] max-w-[440px]"
+            style={{
+              ...leftStyle.container,
+              top: `${topOffsetPx}px`,
+              right: `calc(50% + ${halfGapVh}vh)`,
+              transform: `scale(${hudScale})`,
+              transformOrigin: 'top right',
+            }}
           >
             <div className="flex items-center justify-end gap-2 mb-0.5">
               <span
@@ -203,8 +210,14 @@ export function HudWings({
 
           {/* RIGHT WING: Opposing Team */}
           <div
-            className="rl-wing-right pl-4 pr-3.5 py-1.5 min-w-[260px] max-w-[440px]"
-            style={rightStyle.container}
+            className="rl-wing-right absolute pointer-events-none pl-4 pr-3.5 py-1.5 min-w-[260px] max-w-[440px]"
+            style={{
+              ...rightStyle.container,
+              top: `${topOffsetPx}px`,
+              left: `calc(50% + ${halfGapVh}vh)`,
+              transform: `scale(${hudScale})`,
+              transformOrigin: 'top left',
+            }}
           >
             <div className="flex items-center justify-start gap-2 mb-0.5">
               <span
@@ -218,14 +231,19 @@ export function HudWings({
               {rightPlayers.map((p) => renderRow(p, 'right', rightStyle.textColor))}
             </div>
           </div>
-        </div>
+        </>
       )}
 
       {/* TOP-RIGHT SESSION RECORD CARD */}
       <div
-        className={`absolute top-[7px] right-3 flex items-center gap-1.5 ${
+        className={`absolute right-3 flex items-center gap-1.5 ${
           clickThrough && inDesktop ? 'pointer-events-none' : 'pointer-events-auto'
         }`}
+        style={{
+          top: `${Math.max(4, Math.round(7 * hudScale))}px`,
+          transform: `scale(${hudScale})`,
+          transformOrigin: 'top right',
+        }}
       >
         <button
           onClick={() => onOpenDeck('record')}

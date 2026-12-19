@@ -85,6 +85,9 @@ export interface AppSettings {
   mmrApiBase: string;
   rapidApiKey: string;
   opacity: number;
+  hudScaleMode: 'auto' | 'manual';
+  /** Rocket League Interface Scale (0.50 .. 1.30, e.g. 0.77 for 77%) */
+  hudScale: number;
   showPeak: boolean;
   showDivision: boolean;
   showBoost: boolean;
@@ -121,6 +124,7 @@ export interface SystemTelemetryStatus {
   activeSource: 'stats_api' | 'visual_ocr' | 'idle' | string;
   rlRunning: boolean;
   rlMonitorLabel: string;
+  detectedHudScale?: number | null;
 }
 
 export interface PlaylistRecord {
