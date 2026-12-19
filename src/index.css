@@ -24,9 +24,43 @@ body,
   height: 100%;
   margin: 0;
   padding: 0;
-  background: var(--rl-bg);
+  background: transparent;
   font-family: var(--font-sans);
   overflow: hidden;
+}
+
+.rl-wing-left {
+  clip-path: polygon(10px 0, 100% 0, calc(100% - 10px) 100%, 0 100%);
+  background: linear-gradient(
+    90deg,
+    rgba(6, 12, 22, 0.92) 0%,
+    rgba(10, 22, 38, 0.88) 78%,
+    rgba(18, 52, 86, 0.9) 100%
+  );
+  box-shadow: inset 0 1px 0 rgba(125, 211, 252, 0.35), 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+.rl-wing-right {
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 100%, 10px 100%);
+  background: linear-gradient(
+    270deg,
+    rgba(14, 8, 22, 0.92) 0%,
+    rgba(28, 13, 36, 0.88) 78%,
+    rgba(78, 22, 74, 0.88) 100%
+  );
+  box-shadow: inset 0 1px 0 rgba(232, 121, 249, 0.38), 0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+.rl-record-card {
+  clip-path: polygon(10px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
+  background: linear-gradient(135deg, rgba(7, 11, 18, 0.92), rgba(14, 21, 34, 0.88));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 8px 22px rgba(0, 0, 0, 0.55);
+}
+
+.rl-preview-backdrop {
+  background-image: url('/art/rl-match-preview.jpg');
+  background-size: cover;
+  background-position: top center;
 }
 
 .font-display {

@@ -15,18 +15,17 @@
       {
         "label": "main",
         "title": "BoostRead",
-        "width": 390,
-        "height": 420,
-        "minWidth": 300,
-        "minHeight": 120,
+        "width": 1920,
+        "height": 150,
+        "minWidth": 320,
+        "minHeight": 90,
         "decorations": false,
-        "transparent": false,
+        "transparent": true,
         "alwaysOnTop": true,
         "resizable": false,
         "maximizable": false,
         "shadow": false,
-        "visible": true,
-        "backgroundColor": "#070b12"
+        "visible": true
       }
     ],
     "security": {

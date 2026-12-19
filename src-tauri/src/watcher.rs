@@ -1,7 +1,11 @@
 use crate::capture::{capture_rect_rgba, check_fortnite_visibility_on_monitor, resolve_monitor};
 use crate::mmr::{lookup_player_mmr, PlayerMmrRecord};
 use crate::ocr::{detect_rgba, get_status};
-use crate::scoreboard::{has_scoreboard_signature, parse_scoreboard_ocr, ParsedScoreboard};
+use crate::scoreboard::{
+    detect_match_result, has_scoreboard_signature, parse_join_feed_names, parse_scoreboard_ocr,
+    ParsedScoreboard, PlaylistKey,
+};
+use crate::session::{load_session, record_match_result, SessionState};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -38,6 +42,7 @@ struct WatcherConfig {
     api_key: Option<String>,
     auto_scan: bool,
     last_lobby_sig: String,
+    last_playlist: Option<PlaylistKey>,
 }
 
 pub struct WatcherController {
@@ -46,6 +51,7 @@ pub struct WatcherController {
     manual_scan_flag: Arc<AtomicBool>,
     tab_hint_until_ms: Arc<AtomicU64>,
     config: Arc<Mutex<WatcherConfig>>,
+    pub session: Arc<Mutex<SessionState>>,
 }
 
 impl Default for WatcherController {
@@ -59,7 +65,9 @@ impl Default for WatcherController {
                 api_key: None,
                 auto_scan: true,
                 last_lobby_sig: String::new(),
+                last_playlist: None,
             })),
+            session: Arc::new(Mutex::new(load_session())),
         }
     }
 }
@@ -123,6 +131,7 @@ impl WatcherController {
         let manual = self.manual_scan_flag.clone();
         let tab_hint = self.tab_hint_until_ms.clone();
         let config = self.config.clone();
+        let session = self.session.clone();
 
         std::thread::Builder::new()
             .name("rl-auto-watcher".into())
@@ -182,10 +191,11 @@ impl WatcherController {
                     let w = mon.width as usize;
                     let h = mon.height as usize;
 
-                    // Automatic visual gate: only run OCR when scoreboard colors show up,
-                    // OR on a passive Tab press, OR on manual F9.
+                    // Run fast OCR on scoreboard trigger, passive Tab, manual F9, or every 3.5s
+                    // to catch loading screens, join feed ("joined the match"), and end-of-match Victory/Defeat.
                     let scoreboard_visible = has_scoreboard_signature(&rgba, w, h);
-                    if !is_manual && !hint_ready && !scoreboard_visible {
+                    let periodic_check = last_ocr_at.elapsed() >= Duration::from_millis(3500);
+                    if !is_manual && !hint_ready && !scoreboard_visible && !periodic_check {
                         std::thread::sleep(Duration::from_millis(320));
                         continue;
                     }
@@ -195,11 +205,32 @@ impl WatcherController {
 
                     let ocr_res = detect_rgba(&rgba, w, h);
                     if ocr_res.ok {
+                        // 1) Check end-of-match Victory/Defeat banner for Session Record Tracker
+                        if let Some(won) = detect_match_result(&ocr_res.texts) {
+                            let pl = config.lock().unwrap().last_playlist.unwrap_or(PlaylistKey::Ranked2v2);
+                            let mut sess = session.lock().unwrap();
+                            if record_match_result(&mut sess, pl, won, true) {
+                                let _ = app.emit("rl:session-update", sess.clone());
+                            }
+                        }
+
+                        // 2) Check top-left join feed ("<name> joined the match")
+                        let joined = parse_join_feed_names(
+                            &ocr_res.texts,
+                            ocr_res.resized_image_width,
+                            ocr_res.resized_image_height,
+                        );
+                        if !joined.is_empty() {
+                            let _ = app.emit("rl:join-feed", json!({ "names": joined }));
+                        }
+
+                        // 3) Full scoreboard parse (playlist + Blue/Orange players)
                         if let Some(parsed) =
                             parse_scoreboard_ocr(&ocr_res.texts, ocr_res.resized_image_width, ocr_res.resized_image_height)
                         {
                             let (prev_sig, api_key) = {
-                                let cfg = config.lock().unwrap();
+                                let mut cfg = config.lock().unwrap();
+                                cfg.last_playlist = Some(parsed.playlist);
                                 (cfg.last_lobby_sig.clone(), cfg.api_key.clone())
                             };
 

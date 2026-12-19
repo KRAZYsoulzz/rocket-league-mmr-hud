@@ -3,6 +3,7 @@ pub mod input_hooks;
 pub mod mmr;
 pub mod ocr;
 pub mod scoreboard;
+pub mod session;
 pub mod storage;
 pub mod watcher;
 pub mod window_mgr;
@@ -10,7 +11,9 @@ pub mod window_mgr;
 use capture::{list_monitors, resolve_monitor};
 use mmr::{clear_cache, lookup_player_mmr, PlayerMmrRecord};
 use ocr::{get_status, init_engine, PaddleEngineStatus};
+use scoreboard::PlaylistKey;
 use serde_json::{json, Value};
+use session::{record_match_result, reset_session, SessionState};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use storage::{append_diag_log, read_json_file, state_file, write_json_atomic};
@@ -67,9 +70,36 @@ fn state_save(state: Value, app_state: State<'_, AppState>) -> bool {
     write_json_atomic(&state_file(), &state)
 }
 
+fn apply_overlay_geometry(app: &AppHandle, mode: &str, monitor_index: i32) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let mon = resolve_monitor(monitor_index);
+    let scale = mon.scale_factor.max(1.0);
+    if mode == "deck" {
+        let w = 420.0_f64;
+        let h = 560.0_f64;
+        let x = mon.x as f64 / scale + ((mon.width as f64 / scale) - w) * 0.5;
+        let y = mon.y as f64 / scale + ((mon.height as f64 / scale) - h) * 0.5;
+        let _ = win.set_size(tauri::LogicalSize::new(w, h));
+        let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+        set_window_click_through(&win, false);
+    } else {
+        let w = mon.width as f64 / scale;
+        let h = 148.0_f64;
+        let x = mon.x as f64 / scale;
+        let y = mon.y as f64 / scale;
+        let _ = win.set_size(tauri::LogicalSize::new(w, h));
+        let _ = win.set_position(tauri::LogicalPosition::new(x, y));
+        set_window_click_through(&win, true);
+    }
+}
+
 #[tauri::command]
 fn window_set_mode(app: AppHandle, app_state: State<'_, AppState>, mode: String) {
     set_mode(&app, &app_state.win_mgr, &mode);
+    let mon_idx = app_state.watcher.current_monitor_index();
+    apply_overlay_geometry(&app, &mode, mon_idx);
 }
 
 #[tauri::command]
@@ -204,6 +234,25 @@ fn rl_clear_cache(app_state: State<'_, AppState>) -> Value {
 }
 
 #[tauri::command]
+fn rl_get_session(app_state: State<'_, AppState>) -> SessionState {
+    app_state.watcher.session.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn rl_record_result(app_state: State<'_, AppState>, playlist: PlaylistKey, won: bool) -> SessionState {
+    let mut sess = app_state.watcher.session.lock().unwrap();
+    let _ = record_match_result(&mut sess, playlist, won, false);
+    sess.clone()
+}
+
+#[tauri::command]
+fn rl_reset_session(app_state: State<'_, AppState>) -> SessionState {
+    let mut sess = app_state.watcher.session.lock().unwrap();
+    reset_session(&mut sess);
+    sess.clone()
+}
+
+#[tauri::command]
 fn app_open_external(app: AppHandle, url: String) -> Value {
     let allowed = url.starts_with("https://") || url.starts_with("http://");
     if !allowed {
@@ -328,6 +377,7 @@ pub fn run() {
 
             if let Some(main_win) = app.get_webview_window("main") {
                 init_main_window(&main_win);
+                apply_overlay_geometry(&handle, "hud", initial_monitor);
                 let win_for_ev = main_win.clone();
                 let app_for_ev = handle.clone();
                 main_win.on_window_event(move |ev| match ev {
@@ -452,6 +502,9 @@ pub fn run() {
             rl_set_api_key,
             rl_lookup_player,
             rl_clear_cache,
+            rl_get_session,
+            rl_record_result,
+            rl_reset_session,
             app_open_external,
         ])
         .run(tauri::generate_context!())

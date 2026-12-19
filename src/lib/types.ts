@@ -78,3 +78,15 @@ export interface OcrStatus {
   initMs: number;
   engine: string;
 }
+
+export interface PlaylistRecord {
+  wins: number;
+  losses: number;
+  streak: number;
+}
+
+export interface SessionState {
+  startedAtSec: number;
+  lastResultAtSec: number;
+  records: Record<string, PlaylistRecord>;
+}

@@ -103,6 +103,56 @@ pub struct ParsedScoreboard {
     pub lobby_signature: String,
 }
 
+/// Detect end-of-match Victory/Defeat banners from OCR text.
+pub fn detect_match_result(boxes: &[OcrTextBox]) -> Option<bool> {
+    for tb in boxes {
+        if tb.mean < 0.62 {
+            continue;
+        }
+        let up = tb.text.trim().to_ascii_uppercase();
+        if up == "VICTORY" || up.contains("WINNER") || up == "YOU WIN" || up.contains("BLUE TEAM WINS") {
+            return Some(true);
+        }
+        if up == "DEFEAT" || up == "YOU LOSE" || up.contains("ORANGE TEAM WINS") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// Extract player names from Rocket League's top-left join feed:
+/// e.g. "KRAZYdako joined the match"
+pub fn parse_join_feed_names(boxes: &[OcrTextBox], image_width: usize, image_height: usize) -> Vec<String> {
+    if image_width == 0 || image_height == 0 {
+        return vec![];
+    }
+    let w = image_width as f32;
+    let h = image_height as f32;
+    let mut found = Vec::new();
+    for tb in boxes {
+        if tb.mean < 0.55 {
+            continue;
+        }
+        let (cx, cy) = box_center(&tb.bbox);
+        let nx = cx / w;
+        let ny = cy / h;
+        // Join feed sits top-left (x <= 0.34, y <= 0.24)
+        if nx > 0.36 || ny > 0.26 {
+            continue;
+        }
+        let raw = tb.text.trim();
+        let low = raw.to_ascii_lowercase();
+        if let Some(pos) = low.find("joined the match") {
+            let name_part = raw[..pos].trim();
+            let (_tag, clean) = split_clan_tag(name_part);
+            if clean.len() >= 2 && !found.iter().any(|x: &String| x.eq_ignore_ascii_case(&clean)) {
+                found.push(clean);
+            }
+        }
+    }
+    found
+}
+
 /// Fast visual heuristic checking whether a full-screen RGBA frame likely has
 /// the Rocket League scoreboard open (centered Blue + Orange banner bands).
 pub fn has_scoreboard_signature(rgba: &[u8], width: usize, height: usize) -> bool {
@@ -439,6 +489,18 @@ mod tests {
                 [cx - 30.0, cy + 10.0],
             ],
         }
+    }
+
+    #[test]
+    fn parses_join_feed_and_end_match_result() {
+        let join_boxes = vec![mk_box("KRAZYdako joined the match", 140.0, 50.0, 0.94)];
+        assert_eq!(parse_join_feed_names(&join_boxes, 1920, 1080), vec!["KRAZYdako"]);
+
+        let win_boxes = vec![mk_box("VICTORY", 960.0, 260.0, 0.97)];
+        assert_eq!(detect_match_result(&win_boxes), Some(true));
+
+        let loss_boxes = vec![mk_box("DEFEAT", 960.0, 260.0, 0.96)];
+        assert_eq!(detect_match_result(&loss_boxes), Some(false));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import type { AppSettings, MonitorInfo, OcrStatus, PlayerMmrRecord } from './types';
+import type { AppSettings, MonitorInfo, OcrStatus, PlayerMmrRecord, PlaylistKey, SessionState } from './types';
 
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -46,5 +46,9 @@ export const bridge = {
       forceRefresh,
     }),
   clearCache: () => invokeSafe<{ ok: boolean }>('rl_clear_cache'),
+  getSession: () => invokeSafe<SessionState>('rl_get_session'),
+  recordResult: (playlist: PlaylistKey, won: boolean) =>
+    invokeSafe<SessionState>('rl_record_result', { playlist, won }),
+  resetSession: () => invokeSafe<SessionState>('rl_reset_session'),
   openExternal: (url: string) => invokeSafe<{ ok: boolean }>('app_open_external', { url }),
 };

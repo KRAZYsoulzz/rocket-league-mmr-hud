@@ -1,4 +1,4 @@
-import type { PlayerLiveEntry, PlaylistKey, PlaylistRating, ScoreboardSnapshot } from './types';
+import type { PlayerLiveEntry, PlaylistKey, PlaylistRating, ScoreboardSnapshot, SessionState } from './types';
 
 export interface PlaylistMeta {
   key: PlaylistKey;
@@ -82,6 +82,22 @@ export function averageTeamMmr(players: PlayerLiveEntry[], team: 'blue' | 'orang
     .filter((v): v is number => typeof v === 'number');
   if (vals.length === 0) return null;
   return Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
+}
+
+export const DEMO_SESSION: SessionState = {
+  startedAtSec: Math.floor(Date.now() / 1000) - 3600,
+  lastResultAtSec: Math.floor(Date.now() / 1000) - 180,
+  records: {
+    ranked_2v2: { wins: 4, losses: 2, streak: 2 },
+    ranked_3v3: { wins: 1, losses: 1, streak: -1 },
+    hoops: { wins: 2, losses: 0, streak: 2 },
+  },
+};
+
+export function winRatePercent(wins: number, losses: number): number | null {
+  const total = wins + losses;
+  if (total === 0) return null;
+  return Math.round((wins / total) * 100);
 }
 
 /** Realistic preview snapshot used when inspecting layout outside live RL */
