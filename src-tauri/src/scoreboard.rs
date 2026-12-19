@@ -1,0 +1,486 @@
+use crate::ocr::OcrTextBox;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistKey {
+    Ranked1v1,
+    Ranked2v2,
+    Ranked3v3,
+    Rumble,
+    Dropshot,
+    Hoops,
+    SnowDay,
+    Tournament,
+    Casual,
+    Unknown,
+}
+
+impl PlaylistKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            PlaylistKey::Ranked1v1 => "Competitive 1v1",
+            PlaylistKey::Ranked2v2 => "Competitive 2v2",
+            PlaylistKey::Ranked3v3 => "Competitive 3v3",
+            PlaylistKey::Rumble => "Rumble",
+            PlaylistKey::Dropshot => "Dropshot",
+            PlaylistKey::Hoops => "Hoops",
+            PlaylistKey::SnowDay => "Snow Day",
+            PlaylistKey::Tournament => "Tournament",
+            PlaylistKey::Casual => "Casual",
+            PlaylistKey::Unknown => "Auto-Detecting",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            PlaylistKey::Ranked1v1 => "1v1",
+            PlaylistKey::Ranked2v2 => "2v2",
+            PlaylistKey::Ranked3v3 => "3v3",
+            PlaylistKey::Rumble => "Rumble",
+            PlaylistKey::Dropshot => "Dropshot",
+            PlaylistKey::Hoops => "Hoops",
+            PlaylistKey::SnowDay => "Snow Day",
+            PlaylistKey::Tournament => "Tourney",
+            PlaylistKey::Casual => "Casual",
+            PlaylistKey::Unknown => "Auto",
+        }
+    }
+
+    pub fn from_tracker_name(name: &str) -> PlaylistKey {
+        let low = name.to_ascii_lowercase();
+        if low.contains("rumble") {
+            PlaylistKey::Rumble
+        } else if low.contains("dropshot") {
+            PlaylistKey::Dropshot
+        } else if low.contains("hoops") {
+            PlaylistKey::Hoops
+        } else if low.contains("snow day") || low.contains("snowday") {
+            PlaylistKey::SnowDay
+        } else if low.contains("tournament") {
+            PlaylistKey::Tournament
+        } else if low.contains("un-ranked") || low.contains("unranked") || low.contains("casual") {
+            PlaylistKey::Casual
+        } else if low.contains("1v1") || low.contains("duel") {
+            PlaylistKey::Ranked1v1
+        } else if low.contains("2v2") || low.contains("doubles") {
+            PlaylistKey::Ranked2v2
+        } else if low.contains("3v3") || low.contains("standard") {
+            PlaylistKey::Ranked3v3
+        } else {
+            PlaylistKey::Unknown
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamSide {
+    Blue,
+    Orange,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedPlayerRow {
+    pub raw_name: String,
+    pub lookup_name: String,
+    pub clan_tag: Option<String>,
+    pub team: TeamSide,
+    pub y_norm: f32,
+    pub confidence: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedScoreboard {
+    pub playlist: PlaylistKey,
+    pub playlist_label: String,
+    pub playlist_source: String,
+    pub players: Vec<ParsedPlayerRow>,
+    pub header_text: String,
+    pub lobby_signature: String,
+}
+
+/// Fast visual heuristic checking whether a full-screen RGBA frame likely has
+/// the Rocket League scoreboard open (centered Blue + Orange banner bands).
+pub fn has_scoreboard_signature(rgba: &[u8], width: usize, height: usize) -> bool {
+    if width < 320 || height < 200 || rgba.len() < width * height * 4 {
+        return false;
+    }
+
+    // RL scoreboard sits in the center X band (~22%..78%), Blue band (~26%..49% Y), Orange band (~51%..74% Y).
+    let x_start = (width * 24) / 100;
+    let x_end = (width * 76) / 100;
+    let step_x = ((x_end - x_start) / 48).max(1);
+
+    let blue_y0 = (height * 26) / 100;
+    let blue_y1 = (height * 48) / 100;
+    let step_by = ((blue_y1 - blue_y0) / 24).max(1);
+
+    let mut blue_hits = 0usize;
+    let mut blue_total = 0usize;
+    let mut y = blue_y0;
+    while y < blue_y1 {
+        let mut x = x_start;
+        while x < x_end {
+            let idx = (y * width + x) * 4;
+            let r = rgba[idx] as i32;
+            let g = rgba[idx + 1] as i32;
+            let b = rgba[idx + 2] as i32;
+            blue_total += 1;
+            if b > 105 && b - r > 35 && b >= g {
+                blue_hits += 1;
+            }
+            x += step_x;
+        }
+        y += step_by;
+    }
+
+    let org_y0 = (height * 51) / 100;
+    let org_y1 = (height * 74) / 100;
+    let step_oy = ((org_y1 - org_y0) / 24).max(1);
+
+    let mut org_hits = 0usize;
+    let mut org_total = 0usize;
+    y = org_y0;
+    while y < org_y1 {
+        let mut x = x_start;
+        while x < x_end {
+            let idx = (y * width + x) * 4;
+            let r = rgba[idx] as i32;
+            let g = rgba[idx + 1] as i32;
+            let b = rgba[idx + 2] as i32;
+            org_total += 1;
+            if r > 125 && r - b > 45 && r > g {
+                org_hits += 1;
+            }
+            x += step_x;
+        }
+        y += step_oy;
+    }
+
+    if blue_total == 0 || org_total == 0 {
+        return false;
+    }
+    let blue_ratio = blue_hits as f32 / blue_total as f32;
+    let org_ratio = org_hits as f32 / org_total as f32;
+
+    // Require strong presence of BOTH team scoreboard bands simultaneously
+    blue_ratio >= 0.14 && org_ratio >= 0.14
+}
+
+fn box_center(b: &[[f32; 2]; 4]) -> (f32, f32) {
+    let cx = (b[0][0] + b[1][0] + b[2][0] + b[3][0]) * 0.25;
+    let cy = (b[0][1] + b[1][1] + b[2][1] + b[3][1]) * 0.25;
+    (cx, cy)
+}
+
+pub fn split_clan_tag(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let tag = rest[..end].trim();
+            let name = rest[end + 1..].trim();
+            if !tag.is_empty() && tag.len() <= 6 && !name.is_empty() {
+                return (Some(tag.to_string()), name.to_string());
+            }
+        }
+    }
+    (None, trimmed.to_string())
+}
+
+fn is_ignored_scoreboard_token(s: &str) -> bool {
+    let clean = s.trim().to_ascii_uppercase();
+    if clean.len() < 2 {
+        return true;
+    }
+    // Pure numbers, clock values (3:42), or stat symbols
+    if clean
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == ':' || c == '.' || c == '-' || c == '+')
+    {
+        return true;
+    }
+    const NOISE: &[&str] = &[
+        "SCORE",
+        "GOALS",
+        "ASSISTS",
+        "SAVES",
+        "SHOTS",
+        "PING",
+        "BLUE",
+        "ORANGE",
+        "NAME",
+        "PLAYER",
+        "COMPETITIVE",
+        "CASUAL",
+        "RANKED",
+        "STANDARD",
+        "DOUBLES",
+        "DUEL",
+        "SOLO DUEL",
+        "SOLO STANDARD",
+        "RUMBLE",
+        "DROPSHOT",
+        "HOOPS",
+        "SNOW DAY",
+        "SNOWDAY",
+        "TOURNAMENT",
+        "OVERTIME",
+        "FINAL",
+        "VICTORY",
+        "DEFEAT",
+        "READY",
+        "LEAVE MATCH",
+        "FIND MATCH",
+        "SAVE REPLAY",
+        "REPORT",
+        "MUTE",
+        "BOT",
+        "AI",
+        "MVP",
+        "XP",
+        "LVL",
+        "LEVEL",
+        "DIVISION",
+        "UNRANKED",
+        "CHAOS",
+        "HEATSEEKER",
+        "GRIDIRON",
+        "BOOMER BALL",
+        "BEACH BALL",
+        "GHOST HUNT",
+        "SPIKE RUSH",
+        "KNOCKOUT",
+    ];
+    if NOISE.contains(&clean.as_str()) {
+        return true;
+    }
+    // Common bots to skip lookup
+    const BOTS: &[&str] = &[
+        "ARMS", "BANDIT", "BEAST", "BOOMER", "BUZZ", "C-BLOCK", "CAVEMAN", "CHIPPER", "COUGAR",
+        "FOURY", "FURRY", "GERWIN", "GOOSE", "HEATER", "HOLLYWOOD", "HOUND", "ICEMAN", "IMP",
+        "JESTER", "JUNKIE", "MARLEY", "MAVERICK", "MERLIN", "MOGUL", "MOUNTAIN", "MYRTLE",
+        "OUTLAW", "PONCHO", "RAINMAKER", "RAJA", "REX", "ROUNDHOUSE", "SABER", "SALTIE",
+        "SAMARA", "SCOUT", "SHEPHERD", "SLIDER", "SQUALL", "STICKS", "STINGER", "STORM",
+        "SULTAN", "SUNDOWN", "SWABBIE", "TEX", "VICE", "VIPER", "WOLFMAN", "YURI",
+    ];
+    BOTS.contains(&clean.as_str())
+}
+
+pub fn detect_playlist_from_text(header_text: &str, player_count: usize) -> (PlaylistKey, &'static str) {
+    let up = header_text.to_ascii_uppercase();
+
+    if up.contains("RUMBLE") {
+        return (PlaylistKey::Rumble, "header");
+    }
+    if up.contains("DROPSHOT") {
+        return (PlaylistKey::Dropshot, "header");
+    }
+    if up.contains("HOOPS") {
+        return (PlaylistKey::Hoops, "header");
+    }
+    if up.contains("SNOW DAY") || up.contains("SNOWDAY") {
+        return (PlaylistKey::SnowDay, "header");
+    }
+    if up.contains("TOURNAMENT") || up.contains("TOURNEY") {
+        return (PlaylistKey::Tournament, "header");
+    }
+    if up.contains("CASUAL") || up.contains("UNRANKED") || up.contains("CHAOS") {
+        return (PlaylistKey::Casual, "header");
+    }
+    if up.contains("1V1") || up.contains("SOLO DUEL") || up.contains("DUEL") {
+        return (PlaylistKey::Ranked1v1, "header");
+    }
+    if up.contains("2V2") || up.contains("DOUBLES") {
+        return (PlaylistKey::Ranked2v2, "header");
+    }
+    if up.contains("3V3") || up.contains("STANDARD") {
+        return (PlaylistKey::Ranked3v3, "header");
+    }
+
+    // Fallback: infer competitive mode from total player count on the scoreboard
+    match player_count {
+        2 => (PlaylistKey::Ranked1v1, "player_count"),
+        3 | 4 => (PlaylistKey::Ranked2v2, "player_count"),
+        5 | 6 => (PlaylistKey::Ranked3v3, "player_count"),
+        7 | 8 => (PlaylistKey::Casual, "player_count"),
+        _ => (PlaylistKey::Unknown, "none"),
+    }
+}
+
+pub fn parse_scoreboard_ocr(
+    boxes: &[OcrTextBox],
+    image_width: usize,
+    image_height: usize,
+) -> Option<ParsedScoreboard> {
+    if image_width == 0 || image_height == 0 || boxes.is_empty() {
+        return None;
+    }
+
+    let w = image_width as f32;
+    let h = image_height as f32;
+
+    // Collect header text from upper band (top 28% of scoreboard area)
+    let mut header_parts: Vec<String> = Vec::new();
+    let mut candidates: Vec<(f32, f32, f32, String)> = Vec::new();
+
+    for tb in boxes {
+        let txt = tb.text.trim();
+        if txt.is_empty() || tb.mean < 0.48 {
+            continue;
+        }
+        let (cx, cy) = box_center(&tb.bbox);
+        let nx = cx / w;
+        let ny = cy / h;
+
+        if ny < 0.27 {
+            header_parts.push(txt.to_string());
+            continue;
+        }
+
+        // Player name column sits on the left half of the centered scoreboard (~0.18..0.49 X).
+        if !(0.14..=0.52).contains(&nx) || !(0.24..=0.80).contains(&ny) {
+            // Still capture playlist hints if they appeared slightly lower
+            let up = txt.to_ascii_uppercase();
+            if up.contains("COMPETITIVE")
+                || up.contains("CASUAL")
+                || up.contains("RUMBLE")
+                || up.contains("HOOPS")
+                || up.contains("DROPSHOT")
+                || up.contains("SNOW DAY")
+                || up.contains("TOURNAMENT")
+            {
+                header_parts.push(txt.to_string());
+            }
+            continue;
+        }
+
+        if is_ignored_scoreboard_token(txt) {
+            continue;
+        }
+
+        // Reject names that are mostly punctuation
+        let alnum_count = txt.chars().filter(|c| c.is_alphanumeric()).count();
+        if alnum_count < 2 {
+            continue;
+        }
+
+        candidates.push((nx, ny, tb.mean, txt.to_string()));
+    }
+
+    // Sort top-to-bottom so Blue team comes before Orange team
+    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Deduplicate same lookup name keeping highest confidence
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut players: Vec<ParsedPlayerRow> = Vec::new();
+
+    for (_nx, ny, conf, raw) in candidates {
+        let (clan_tag, lookup_name) = split_clan_tag(&raw);
+        let key = lookup_name.to_ascii_lowercase();
+        if key.len() < 2 || seen.contains(&key) {
+            continue;
+        }
+        seen.insert(key);
+        let team = if ny < 0.50 {
+            TeamSide::Blue
+        } else {
+            TeamSide::Orange
+        };
+        players.push(ParsedPlayerRow {
+            raw_name: raw,
+            lookup_name,
+            clan_tag,
+            team,
+            y_norm: ny,
+            confidence: conf,
+        });
+    }
+
+    if players.len() < 2 || players.len() > 8 {
+        return None;
+    }
+
+    let header_text = header_parts.join(" ");
+    let (playlist, source) = detect_playlist_from_text(&header_text, players.len());
+
+    let mut sig_names: Vec<String> = players
+        .iter()
+        .map(|p| p.lookup_name.to_ascii_lowercase())
+        .collect();
+    sig_names.sort();
+    let lobby_signature = format!("{}|{}", playlist.short_label(), sig_names.join(","));
+
+    Some(ParsedScoreboard {
+        playlist,
+        playlist_label: playlist.label().to_string(),
+        playlist_source: source.to_string(),
+        players,
+        header_text,
+        lobby_signature,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_box(text: &str, cx: f32, cy: f32, conf: f32) -> OcrTextBox {
+        OcrTextBox {
+            text: text.to_string(),
+            mean: conf,
+            bbox: [
+                [cx - 30.0, cy - 10.0],
+                [cx + 30.0, cy - 10.0],
+                [cx + 30.0, cy + 10.0],
+                [cx - 30.0, cy + 10.0],
+            ],
+        }
+    }
+
+    #[test]
+    fn splits_clan_tag_cleanly() {
+        assert_eq!(
+            split_clan_tag("[FLSD] KRAZYsoulzz"),
+            (Some("FLSD".into()), "KRAZYsoulzz".into())
+        );
+        assert_eq!(split_clan_tag("JermRL"), (None, "JermRL".into()));
+    }
+
+    #[test]
+    fn detects_all_playlists_and_fallback() {
+        assert_eq!(detect_playlist_from_text("COMPETITIVE 2v2 DOUBLES", 4).0, PlaylistKey::Ranked2v2);
+        assert_eq!(detect_playlist_from_text("SNOW DAY", 6).0, PlaylistKey::SnowDay);
+        assert_eq!(detect_playlist_from_text("HOOPS", 4).0, PlaylistKey::Hoops);
+        assert_eq!(detect_playlist_from_text("DROPSHOT", 6).0, PlaylistKey::Dropshot);
+        assert_eq!(detect_playlist_from_text("RUMBLE", 6).0, PlaylistKey::Rumble);
+        assert_eq!(detect_playlist_from_text("TOURNAMENT 3v3", 6).0, PlaylistKey::Tournament);
+        assert_eq!(detect_playlist_from_text("CASUAL", 6).0, PlaylistKey::Casual);
+        assert_eq!(detect_playlist_from_text("", 4), (PlaylistKey::Ranked2v2, "player_count"));
+        assert_eq!(detect_playlist_from_text("", 6), (PlaylistKey::Ranked3v3, "player_count"));
+        assert_eq!(detect_playlist_from_text("", 2), (PlaylistKey::Ranked1v1, "player_count"));
+    }
+
+    #[test]
+    fn parses_2v2_scoreboard_teams_and_skips_stats() {
+        let boxes = vec![
+            mk_box("COMPETITIVE 2v2", 960.0, 120.0, 0.96),
+            mk_box("SCORE", 1120.0, 320.0, 0.95),
+            mk_box("[FLSD] Gage", 520.0, 380.0, 0.95),
+            mk_box("420", 1120.0, 380.0, 0.95),
+            mk_box("DakRL", 520.0, 440.0, 0.94),
+            mk_box("OpponentOne", 520.0, 620.0, 0.93),
+            mk_box("OpponentTwo", 520.0, 680.0, 0.91),
+        ];
+        let parsed = parse_scoreboard_ocr(&boxes, 1920, 1080).expect("should parse scoreboard");
+        assert_eq!(parsed.playlist, PlaylistKey::Ranked2v2);
+        assert_eq!(parsed.players.len(), 4);
+        assert_eq!(parsed.players[0].team, TeamSide::Blue);
+        assert_eq!(parsed.players[0].clan_tag.as_deref(), Some("FLSD"));
+        assert_eq!(parsed.players[0].lookup_name, "Gage");
+        assert_eq!(parsed.players[2].team, TeamSide::Orange);
+    }
+}

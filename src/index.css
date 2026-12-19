@@ -1,0 +1,73 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Chakra Petch", system-ui, sans-serif;
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --rl-bg: #070b12;
+  --rl-panel: rgba(11, 17, 28, 0.92);
+  --rl-border: rgba(148, 163, 184, 0.16);
+  --rl-blue: #29c5ff;
+  --rl-blue-dim: rgba(41, 197, 255, 0.14);
+  --rl-orange: #ff7a1a;
+  --rl-orange-dim: rgba(255, 122, 26, 0.15);
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: var(--rl-bg);
+  font-family: var(--font-sans);
+  overflow: hidden;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.drag-region {
+  -webkit-app-region: drag;
+}
+
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.rl-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+.rl-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.rl-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 999px;
+}
+
+.rl-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(41, 197, 255, 0.45);
+}
+
+.hud-banner-bg {
+  background-image:
+    linear-gradient(180deg, rgba(7, 11, 18, 0.35) 0%, rgba(7, 11, 18, 0.92) 100%),
+    url('/art/hud-banner.jpg');
+  background-size: cover;
+  background-position: center;
+}
