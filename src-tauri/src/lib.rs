@@ -26,8 +26,8 @@ use tauri_plugin_updater::UpdaterExt;
 use watcher::{ScoreboardSnapshot, SystemTelemetryStatus, WatcherController};
 use window_mgr::{
     apply_rounded_corners, apply_rounded_corners_for_size, set_window_click_through,
-    set_window_non_activating, set_window_opacity, set_window_topmost, HudMode,
-    WindowManagerState,
+    set_window_non_activating, set_window_opacity, set_window_topmost, show_window_no_activate,
+    HudMode, WindowManagerState,
 };
 
 pub struct AppState {
@@ -89,7 +89,7 @@ pub(crate) fn apply_overlay_geometry(app: &AppHandle, mode: &str, monitor_index:
         let _ = win.set_size(PhysicalSize::new(hud_w, hud_h));
         let _ = win.set_position(PhysicalPosition::new(mon.x, mon.y));
         set_window_topmost(&win, true);
-        let _ = win.show();
+        show_window_no_activate(&win);
 
         let locked = app
             .try_state::<AppState>()
@@ -150,9 +150,17 @@ fn state_save(app: AppHandle, state: Value, app_state: State<'_, AppState>) -> b
 
 #[tauri::command]
 fn window_set_mode(app: AppHandle, app_state: State<'_, AppState>, mode: String) {
+    let next_mode = HudMode::from_str(&mode);
     {
         let mut st = app_state.win_mgr.lock().unwrap_or_else(|e| e.into_inner());
-        st.mode = HudMode::from_str(&mode);
+        st.mode = next_mode;
+        // Always restore click-through lock when returning to HUD mode so the top strip never blocks Discord/browsers
+        if !matches!(next_mode, HudMode::Deck) {
+            st.click_through = true;
+        }
+    }
+    if !matches!(next_mode, HudMode::Deck) {
+        let _ = app.emit("hud:click-through-changed", true);
     }
     let mon_idx = app_state.watcher.current_monitor_index();
     apply_overlay_geometry(&app, &mode, mon_idx);
@@ -608,8 +616,16 @@ pub(crate) fn trigger_hotkey(app: &AppHandle, key: &str) {
                     HudMode::Deck
                 };
                 st.mode = next;
-                if matches!(next, HudMode::Deck) { "deck" } else { "hud" }
+                if matches!(next, HudMode::Deck) {
+                    "deck"
+                } else {
+                    st.click_through = true;
+                    "hud"
+                }
             };
+            if next_mode == "hud" {
+                let _ = app.emit("hud:click-through-changed", true);
+            }
             let mon_idx = st_handle.watcher.current_monitor_index();
             apply_overlay_geometry(app, next_mode, mon_idx);
             let _ = app.emit("hud:mode-changed", next_mode);

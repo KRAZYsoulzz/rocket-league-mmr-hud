@@ -15,7 +15,8 @@ use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, GetWindowRect, SetWindowDisplayAffinity,
     SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNOACTIVATE,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT,
 };
@@ -57,7 +58,7 @@ impl Default for WindowManagerState {
     fn default() -> Self {
         Self {
             mode: HudMode::Hud,
-            click_through: false,
+            click_through: true,
             capture_protected: true,
             last_opacity: 0.92,
             last_hud_pos: None,
@@ -153,9 +154,29 @@ pub fn set_window_non_activating(_win: &WebviewWindow, _non_activating: bool) {}
 
 #[cfg(windows)]
 pub fn set_window_click_through(win: &WebviewWindow, enabled: bool) {
-    // Tauri v2 / Wry handles click-through cleanly on transparent WebView2 windows
-    // without clobbering DirectComposition alpha via WS_EX_LAYERED.
+    // Tauri v2 / Wry handles WebView2 hit-testing, and we explicitly enforce Win32
+    // WS_EX_TRANSPARENT + SWP_FRAMECHANGED so the top HUD strip never swallows clicks
+    // or triggers Windows activation chimes over Discord/browsers.
     let _ = win.set_ignore_cursor_events(enabled);
+    if let Some(hwnd) = get_hwnd(win) {
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let trans = WS_EX_TRANSPARENT.0 as i32;
+            let next = if enabled { ex | trans } else { ex & !trans };
+            if next != ex {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -211,7 +232,7 @@ pub fn make_toast_non_activating(win: &WebviewWindow) {
 }
 
 #[cfg(windows)]
-fn show_window_no_activate(win: &WebviewWindow) {
+pub fn show_window_no_activate(win: &WebviewWindow) {
     if let Some(hwnd) = get_hwnd(win) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -231,7 +252,7 @@ fn show_window_no_activate(win: &WebviewWindow) {
 }
 
 #[cfg(not(windows))]
-fn show_window_no_activate(win: &WebviewWindow) {
+pub fn show_window_no_activate(win: &WebviewWindow) {
     let _ = win.show();
 }
 

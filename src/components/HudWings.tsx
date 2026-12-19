@@ -164,10 +164,10 @@ export function HudWings({
 
   const statsConnected = telemetry?.statsApi?.connected ?? false;
   const hudScale = Math.min(1.3, Math.max(0.5, settings.hudScale ?? 0.85));
-  // CRITICAL: Desktop HUD window is a 176px-tall top strip (100vw = full monitor width, 100vh = 176px!).
-  // Always anchor gap using vw (NOT vh): at 100% RL Interface Scale on 16:9, the score bug spans ~19.0vw (~9.5vw/side).
-  const halfGapVw = +(9.85 * hudScale).toFixed(2);
-  const topOffsetPx = Math.max(3, Math.round(5 * hudScale));
+  // Desktop HUD window is a 176px-tall top strip (100vw = full monitor width).
+  // Anchor inner bevel snugly against RL's slanted outer score-box edges (~9.45vw per side at 100% Interface Scale on 16:9).
+  const halfGapVw = +(9.45 * hudScale).toFixed(2);
+  const topOffsetPx = 0;
 
   return (
     <div

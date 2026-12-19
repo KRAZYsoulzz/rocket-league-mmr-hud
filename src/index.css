@@ -25,13 +25,16 @@ body,
   overflow: hidden;
 }
 
-/* Inner bevels match Rocket League's exact score-box slant while outer club rails stay crisp vertical */
+/* Inner bevels match Rocket League's real inward-tapering score-box angle (~6.5°)
+   so the wings hug both score boxes seamlessly at every HUD scale */
 .rl-wing-left {
-  clip-path: polygon(0 0, 100% 0, calc(100% - 12px) 100%, 0 100%);
+  clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 100%, 0 100%);
+  border-bottom-left-radius: 7px;
 }
 
 .rl-wing-right {
-  clip-path: polygon(0 0, 100% 0, 100% 100%, 12px 100%);
+  clip-path: polygon(8px 0, 100% 0, 100% 100%, 0 100%);
+  border-bottom-right-radius: 7px;
 }
 
 .rl-record-card {
