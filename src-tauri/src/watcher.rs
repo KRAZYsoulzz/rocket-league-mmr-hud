@@ -2,8 +2,7 @@ use crate::capture::{capture_rect_rgba, check_fortnite_visibility_on_monitor, re
 use crate::mmr::{lookup_player_mmr, PlayerMmrRecord};
 use crate::ocr::{detect_rgba, get_status};
 use crate::scoreboard::{
-    crop_rgba_norm, detect_match_result, has_scoreboard_signature, parse_right_lobby_panel,
-    parse_scoreboard_ocr, ParsedScoreboard, PlaylistKey,
+    crop_rgba_norm, detect_match_result, parse_right_lobby_panel, ParsedScoreboard, PlaylistKey,
 };
 use crate::session::{load_session, record_match_result, SessionState};
 use serde::{Deserialize, Serialize};
@@ -191,18 +190,16 @@ impl WatcherController {
                     let w = mon.width as usize;
                     let h = mon.height as usize;
 
-                    // Once a match lobby IS locked: only do a lightweight cropped center-banner check every 8s
-                    // for end-of-match Victory/Defeat (or react to manual F9 / new Tab scoreboard).
-                    // While NOT locked yet: check the right-side match-start panel every 1.4s at native resolution!
-                    let scoreboard_visible = has_scoreboard_signature(&rgba, w, h);
+                    // Strict, single-source watcher:
+                    // - Before lock: ONLY read the right-side match-start lobby panel (Server: / READY).
+                    // - After lock:  ONLY watch the cropped center banner for VICTORY / DEFEAT.
                     let lobby_locked = !config.lock().unwrap().last_lobby_sig.is_empty();
                     let min_interval = if lobby_locked {
-                        Duration::from_secs(8)
+                        Duration::from_secs(6)
                     } else {
-                        Duration::from_millis(1400)
+                        Duration::from_millis(1200)
                     };
-                    let periodic_check = last_ocr_at.elapsed() >= min_interval;
-                    if !is_manual && !hint_ready && !scoreboard_visible && !periodic_check {
+                    if !is_manual && !hint_ready && last_ocr_at.elapsed() < min_interval {
                         std::thread::sleep(Duration::from_millis(260));
                         continue;
                     }
@@ -210,7 +207,6 @@ impl WatcherController {
                     last_ocr_at = Instant::now();
                     let _ = app.emit("rl:scan-state", json!({ "scanning": true }));
 
-                    // A) Match-starting right-side lobby panel (cropped 1:1 native pixels for crisp names!)
                     if !lobby_locked || is_manual {
                         if let Some((crop, cw, ch)) = crop_rgba_norm(&rgba, w, h, 0.72, 0.30, 1.0, 0.78) {
                             let lobby_ocr = detect_rgba(&crop, cw, ch);
@@ -225,7 +221,6 @@ impl WatcherController {
                                         cfg.last_playlist = Some(lobby.playlist);
                                         (cfg.last_lobby_sig.clone(), cfg.api_key.clone())
                                     };
-                                    // Lock immediately when full (no "Incoming Player" left); otherwise show partial & keep watching
                                     if is_manual || lobby.lobby_signature != prev_sig {
                                         if !lobby.has_incoming {
                                             config.lock().unwrap().last_lobby_sig =
@@ -241,59 +236,29 @@ impl WatcherController {
                                         };
                                         emit_and_resolve_scoreboard(&app, synthetic, api_key);
                                     }
-                                    let _ = app.emit("rl:scan-state", json!({ "scanning": false }));
-                                    std::thread::sleep(Duration::from_millis(260));
-                                    continue;
+                                } else if is_manual {
+                                    let _ = app.emit(
+                                        "rl:scan-note",
+                                        json!({ "note": "Waiting for the right-side match-start panel." }),
+                                    );
                                 }
                             }
                         }
-                    }
-
-                    // B) Cropped center Victory/Defeat banner check (reliable end-of-match W/L tracking)
-                    if lobby_locked || periodic_check {
-                        if let Some((crop, cw, ch)) = crop_rgba_norm(&rgba, w, h, 0.22, 0.10, 0.78, 0.48) {
-                            let banner_ocr = detect_rgba(&crop, cw, ch);
-                            if banner_ocr.ok {
-                                if let Some(won) = detect_match_result(&banner_ocr.texts) {
-                                    let pl = {
-                                        let mut cfg = config.lock().unwrap();
-                                        cfg.last_lobby_sig.clear();
-                                        cfg.last_playlist.unwrap_or(PlaylistKey::Ranked2v2)
-                                    };
-                                    let mut sess = session.lock().unwrap();
-                                    if record_match_result(&mut sess, pl, won, true) {
-                                        let _ = app.emit("rl:session-update", sess.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // C) Full scoreboard OCR fallback (Tab pressed or manual F9)
-                    if is_manual || hint_ready || scoreboard_visible {
-                        let ocr_res = detect_rgba(&rgba, w, h);
-                        if ocr_res.ok {
-                            if let Some(parsed) = parse_scoreboard_ocr(
-                                &ocr_res.texts,
-                                ocr_res.resized_image_width,
-                                ocr_res.resized_image_height,
-                            ) {
-                                let (prev_sig, api_key) = {
+                    } else if let Some((crop, cw, ch)) =
+                        crop_rgba_norm(&rgba, w, h, 0.22, 0.10, 0.78, 0.48)
+                    {
+                        let banner_ocr = detect_rgba(&crop, cw, ch);
+                        if banner_ocr.ok {
+                            if let Some(won) = detect_match_result(&banner_ocr.texts) {
+                                let pl = {
                                     let mut cfg = config.lock().unwrap();
-                                    cfg.last_playlist = Some(parsed.playlist);
-                                    (cfg.last_lobby_sig.clone(), cfg.api_key.clone())
+                                    cfg.last_lobby_sig.clear();
+                                    cfg.last_playlist.unwrap_or(PlaylistKey::Ranked2v2)
                                 };
-
-                                if is_manual || parsed.lobby_signature != prev_sig {
-                                    config.lock().unwrap().last_lobby_sig =
-                                        parsed.lobby_signature.clone();
-                                    emit_and_resolve_scoreboard(&app, parsed, api_key);
+                                let mut sess = session.lock().unwrap();
+                                if record_match_result(&mut sess, pl, won, true) {
+                                    let _ = app.emit("rl:session-update", sess.clone());
                                 }
-                            } else if is_manual {
-                                let _ = app.emit(
-                                    "rl:scan-note",
-                                    json!({ "note": "No lobby or scoreboard found yet." }),
-                                );
                             }
                         }
                     }
