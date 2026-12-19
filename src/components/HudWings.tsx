@@ -1,6 +1,7 @@
 import { Flame, Maximize2 } from 'lucide-react';
 import { buildWingSurfaceStyle, platformBadge } from '../lib/colors';
 import {
+  formatMmrDelta,
   getRatingForPlaylist,
   playlistShort,
   tierColorClass,
@@ -309,6 +310,16 @@ export function HudWings({
             {activeWinPct != null && (
               <span className="font-mono-num text-[10.5px] text-slate-300 font-semibold">
                 {activeWinPct}%
+              </span>
+            )}
+            {(activeRecord.mmrDelta ?? 0) !== 0 && (
+              <span
+                className={`font-mono-num text-[10.5px] font-bold leading-none ${
+                  (activeRecord.mmrDelta ?? 0) > 0 ? 'text-emerald-300' : 'text-rose-300'
+                }`}
+                title="Session MMR change for active mode"
+              >
+                {formatMmrDelta(activeRecord.mmrDelta ?? 0)}
               </span>
             )}
           </div>

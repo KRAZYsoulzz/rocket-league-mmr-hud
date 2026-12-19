@@ -138,6 +138,18 @@ export function totalSessionTotals(session: SessionState): { wins: number; losse
   return { wins, losses };
 }
 
+export function totalSessionMmrDelta(session: SessionState): number {
+  let delta = 0;
+  for (const rec of Object.values(session.records)) {
+    delta += rec.mmrDelta ?? 0;
+  }
+  return delta;
+}
+
+export function formatMmrDelta(delta: number): string {
+  return delta > 0 ? `+${delta}` : `${delta}`;
+}
+
 export function sessionOverallStreak(session: SessionState): number {
   const recent = session.recentMatches;
   if (!recent || recent.length === 0) return 0;
@@ -242,9 +254,9 @@ export const DEMO_SESSION: SessionState = {
   startedAtSec: Math.floor(Date.now() / 1000) - 3600,
   lastResultAtSec: Math.floor(Date.now() / 1000) - 180,
   records: {
-    ranked_2v2: { wins: 4, losses: 2, streak: 2 },
-    ranked_3v3: { wins: 1, losses: 1, streak: -1 },
-    hoops: { wins: 2, losses: 0, streak: 2 },
+    ranked_2v2: { wins: 4, losses: 2, streak: 2, startMmr: 1190, currentMmr: 1208, mmrDelta: 18 },
+    ranked_3v3: { wins: 1, losses: 1, streak: -1, startMmr: 1090, currentMmr: 1088, mmrDelta: -2 },
+    hoops: { wins: 2, losses: 0, streak: 2, startMmr: 680, currentMmr: 697, mmrDelta: 17 },
   },
   recentMatches: [
     {

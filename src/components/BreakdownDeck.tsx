@@ -29,12 +29,14 @@ import { RankEmblem } from './RankEmblem';
 import {
   ALL_PLAYLISTS,
   aggregateSquadSessionStats,
+  formatMmrDelta,
   formatShortTier,
   getRatingForPlaylist,
   playlistLabel,
   playlistShort,
   sessionOverallStreak,
   tierColorClass,
+  totalSessionMmrDelta,
   totalSessionTotals,
   winRatePercent,
 } from '../lib/playlists';
@@ -144,6 +146,7 @@ export function BreakdownDeck({
 
   const totals = totalSessionTotals(session);
   const totalPct = winRatePercent(totals.wins, totals.losses);
+  const totalMmrDelta = totalSessionMmrDelta(session);
   const overallStreak = sessionOverallStreak(session);
 
   const statsConnected = telemetry?.statsApi?.connected ?? false;
@@ -579,6 +582,17 @@ export function BreakdownDeck({
                         {totalPct != null && (
                           <span className="text-[12px] text-slate-300">{totalPct}%</span>
                         )}
+                        {totalMmrDelta !== 0 && (
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold border leading-none ${
+                              totalMmrDelta > 0
+                                ? 'bg-emerald-500/18 border-emerald-400/40 text-emerald-200'
+                                : 'bg-rose-500/18 border-rose-400/40 text-rose-200'
+                            }`}
+                          >
+                            {formatMmrDelta(totalMmrDelta)} MMR
+                          </span>
+                        )}
                         {overallStreak > 0 && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/18 border border-emerald-400/40 text-emerald-200 leading-none">
                             <Flame className="w-3 h-3 text-amber-300" />
@@ -661,6 +675,15 @@ export function BreakdownDeck({
                               {myRank && (
                                 <span className="text-[10px] text-slate-400 font-semibold">
                                   {myRank.rating}
+                                </span>
+                              )}
+                              {(rec.mmrDelta ?? 0) !== 0 && (
+                                <span
+                                  className={`text-[10px] font-bold ${
+                                    (rec.mmrDelta ?? 0) > 0 ? 'text-emerald-300' : 'text-rose-300'
+                                  }`}
+                                >
+                                  ({formatMmrDelta(rec.mmrDelta ?? 0)})
                                 </span>
                               )}
                             </div>
@@ -910,11 +933,22 @@ export function BreakdownDeck({
                                   </span>
                                 )}
                               </div>
-                              {m.myScore != null && m.oppScore != null && (
-                                <span className="font-mono-num font-bold text-slate-200 shrink-0 ml-2">
-                                  {m.myScore} - {m.oppScore}
-                                </span>
-                              )}
+                              <div className="flex items-center gap-2 shrink-0 ml-2 font-mono-num">
+                                {m.mmrDelta != null && m.mmrDelta !== 0 && (
+                                  <span
+                                    className={`text-[10.5px] font-bold ${
+                                      m.mmrDelta > 0 ? 'text-emerald-300' : 'text-rose-300'
+                                    }`}
+                                  >
+                                    {formatMmrDelta(m.mmrDelta)}
+                                  </span>
+                                )}
+                                {m.myScore != null && m.oppScore != null && (
+                                  <span className="font-bold text-slate-200">
+                                    {m.myScore} - {m.oppScore}
+                                  </span>
+                                )}
+                              </div>
                             </button>
 
                             {isOpen && m.players && (

@@ -131,6 +131,9 @@ export interface PlaylistRecord {
   wins: number;
   losses: number;
   streak: number;
+  startMmr?: number | null;
+  currentMmr?: number | null;
+  mmrDelta?: number;
 }
 
 export interface MatchPlayerStats {
@@ -157,6 +160,7 @@ export interface SessionMatchSummary {
   arena?: string | null;
   overtime: boolean;
   endedAtSec: number;
+  mmrDelta?: number | null;
   players?: MatchPlayerStats[];
 }
 

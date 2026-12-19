@@ -9,6 +9,7 @@ import {
   getRatingForPlaylist,
   rankEmblemSrc,
   sessionOverallStreak,
+  totalSessionMmrDelta,
   totalSessionTotals,
 } from './playlists';
 
@@ -29,6 +30,7 @@ describe('playlist & color helpers', () => {
     expect(averageTeamMmr(DEMO_SNAPSHOT.players, 'blue', 'ranked_2v2')).toBe(1229);
     expect(averageTeamMmr(DEMO_SNAPSHOT.players, 'orange', 'ranked_2v2')).toBe(1450);
     expect(totalSessionTotals(DEMO_SESSION)).toEqual({ wins: 7, losses: 3 });
+    expect(totalSessionMmrDelta(DEMO_SESSION)).toBe(33);
     expect(sessionOverallStreak(DEMO_SESSION)).toBe(3);
     const allSquad = aggregateSquadSessionStats(DEMO_SESSION.recentMatches, 'all');
     expect(allSquad.length).toBe(2);

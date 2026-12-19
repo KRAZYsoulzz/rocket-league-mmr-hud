@@ -15,6 +15,12 @@ pub struct PlaylistRecord {
     pub losses: u32,
     /// Positive = win streak, negative = loss streak
     pub streak: i32,
+    #[serde(default)]
+    pub start_mmr: Option<i32>,
+    #[serde(default)]
+    pub current_mmr: Option<i32>,
+    #[serde(default)]
+    pub mmr_delta: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +57,8 @@ pub struct SessionMatchSummary {
     pub arena: Option<String>,
     pub overtime: bool,
     pub ended_at_sec: u64,
+    #[serde(default)]
+    pub mmr_delta: Option<i32>,
     #[serde(default)]
     pub players: Vec<MatchPlayerStats>,
 }
@@ -176,6 +184,7 @@ pub fn record_match_result_detailed(
             arena: arena.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string()),
             overtime,
             ended_at_sec: now,
+            mmr_delta: None,
             players,
         },
     );
@@ -244,6 +253,55 @@ pub fn adjust_playlist_record(
         }
     }
     save_session(state);
+}
+
+pub fn update_session_playlist_mmr(
+    state: &mut SessionState,
+    playlist: PlaylistKey,
+    new_mmr: i32,
+    match_guid: Option<&str>,
+    prev_match_mmr: Option<i32>,
+) -> bool {
+    if playlist == PlaylistKey::Unknown {
+        return false;
+    }
+    let key = playlist_id_key(playlist).to_string();
+    let entry = state.records.entry(key).or_default();
+    let baseline = match entry.start_mmr {
+        Some(s) => s,
+        None => {
+            let init = prev_match_mmr.unwrap_or(new_mmr);
+            entry.start_mmr = Some(init);
+            init
+        }
+    };
+    let next_delta = new_mmr - baseline;
+    let mut changed = entry.current_mmr != Some(new_mmr) || entry.mmr_delta != next_delta;
+    entry.current_mmr = Some(new_mmr);
+    entry.mmr_delta = next_delta;
+
+    if let (Some(guid), Some(prev)) = (
+        match_guid.map(str::trim).filter(|g| !g.is_empty()),
+        prev_match_mmr,
+    ) {
+        let m_delta = new_mmr - prev;
+        if let Some(m) = state.recent_matches.iter_mut().find(|m| {
+            m.match_guid
+                .as_deref()
+                .map(|g| g.eq_ignore_ascii_case(guid))
+                .unwrap_or(false)
+        }) {
+            if m.mmr_delta != Some(m_delta) {
+                m.mmr_delta = Some(m_delta);
+                changed = true;
+            }
+        }
+    }
+
+    if changed {
+        save_session(state);
+    }
+    changed
 }
 
 pub fn reset_session(state: &mut SessionState) {
@@ -329,5 +387,55 @@ mod tests {
         assert_eq!(r3.wins, 1);
         assert_eq!(r3.losses, 1);
         assert_eq!(r3.streak, -1);
+    }
+
+    #[test]
+    fn tracks_session_and_per_match_mmr_deltas() {
+        let mut s = SessionState::default();
+        assert!(record_match_result_detailed(
+            &mut s,
+            PlaylistKey::Ranked2v2,
+            true,
+            Some("GUID-MMR-1"),
+            Some(3),
+            Some(1),
+            Some("Mannfield"),
+            false,
+            Vec::new(),
+            false
+        ));
+        assert!(update_session_playlist_mmr(
+            &mut s,
+            PlaylistKey::Ranked2v2,
+            1209,
+            Some("GUID-MMR-1"),
+            Some(1200)
+        ));
+        assert_eq!(s.records["ranked_2v2"].start_mmr, Some(1200));
+        assert_eq!(s.records["ranked_2v2"].current_mmr, Some(1209));
+        assert_eq!(s.records["ranked_2v2"].mmr_delta, 9);
+        assert_eq!(s.recent_matches[0].mmr_delta, Some(9));
+
+        assert!(record_match_result_detailed(
+            &mut s,
+            PlaylistKey::Ranked2v2,
+            false,
+            Some("GUID-MMR-2"),
+            Some(1),
+            Some(2),
+            Some("DFH"),
+            false,
+            Vec::new(),
+            false
+        ));
+        assert!(update_session_playlist_mmr(
+            &mut s,
+            PlaylistKey::Ranked2v2,
+            1201,
+            Some("GUID-MMR-2"),
+            Some(1209)
+        ));
+        assert_eq!(s.records["ranked_2v2"].mmr_delta, 1);
+        assert_eq!(s.recent_matches[0].mmr_delta, Some(-8));
     }
 }
