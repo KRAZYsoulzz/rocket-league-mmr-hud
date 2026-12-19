@@ -8,14 +8,14 @@ use tauri::{
 };
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows::Win32::Foundation::{HWND, RECT};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongW, GetWindowRect, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+    GetWindowLongW, GetWindowRect, SetWindowDisplayAffinity,
     SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
-    LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
     WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT,
 };
@@ -124,18 +124,32 @@ pub fn apply_rounded_corners(_win: &WebviewWindow, _clear: bool, _radius_px: i32
 }
 
 #[cfg(windows)]
-pub fn set_window_opacity(win: &WebviewWindow, opacity: f64) -> f64 {
-    let clamped = opacity.clamp(0.35, 1.0);
+pub fn set_window_opacity(_win: &WebviewWindow, opacity: f64) -> f64 {
+    // Opacity is rendered via CSS inside the transparent DirectComposition WebView2 surface
+    // to avoid WS_EX_LAYERED / SetLayeredWindowAttributes breaking per-pixel alpha.
+    opacity.clamp(0.4, 1.0)
+}
+
+#[cfg(windows)]
+pub fn set_window_non_activating(win: &WebviewWindow, non_activating: bool) {
     if let Some(hwnd) = get_hwnd(win) {
         unsafe {
             let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED.0 as i32));
-            let alpha = (clamped * 255.0).round() as u8;
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+            let flags = (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as i32;
+            let next = if non_activating {
+                ex | flags
+            } else {
+                ex & !((WS_EX_NOACTIVATE.0) as i32)
+            };
+            if next != ex {
+                let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
+            }
         }
     }
-    clamped
 }
+
+#[cfg(not(windows))]
+pub fn set_window_non_activating(_win: &WebviewWindow, _non_activating: bool) {}
 
 #[cfg(windows)]
 pub fn set_window_click_through(win: &WebviewWindow, enabled: bool) {

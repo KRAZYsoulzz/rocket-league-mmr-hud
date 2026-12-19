@@ -11,10 +11,6 @@
   --rl-bg: #070b12;
   --rl-panel: rgba(11, 17, 28, 0.92);
   --rl-border: rgba(148, 163, 184, 0.16);
-  --rl-blue: #29c5ff;
-  --rl-blue-dim: rgba(41, 197, 255, 0.14);
-  --rl-orange: #ff7a1a;
-  --rl-orange-dim: rgba(255, 122, 26, 0.15);
 }
 
 html,
@@ -29,32 +25,23 @@ body,
   overflow: hidden;
 }
 
+/* Inner bevels match Rocket League's exact score-box slant while outer club rails stay crisp vertical */
 .rl-wing-left {
-  clip-path: polygon(10px 0, 100% 0, calc(100% - 10px) 100%, 0 100%);
-  background: linear-gradient(
-    90deg,
-    rgba(6, 12, 22, 0.92) 0%,
-    rgba(10, 22, 38, 0.88) 78%,
-    rgba(18, 52, 86, 0.9) 100%
-  );
-  box-shadow: inset 0 1px 0 rgba(125, 211, 252, 0.35), 0 8px 24px rgba(0, 0, 0, 0.55);
+  clip-path: polygon(0 0, 100% 0, calc(100% - 12px) 100%, 0 100%);
 }
 
 .rl-wing-right {
-  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 100%, 10px 100%);
-  background: linear-gradient(
-    270deg,
-    rgba(14, 8, 22, 0.92) 0%,
-    rgba(28, 13, 36, 0.88) 78%,
-    rgba(78, 22, 74, 0.88) 100%
-  );
-  box-shadow: inset 0 1px 0 rgba(232, 121, 249, 0.38), 0 8px 24px rgba(0, 0, 0, 0.55);
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 12px 100%);
 }
 
 .rl-record-card {
-  clip-path: polygon(10px 0, 100% 0, calc(100% - 8px) 100%, 0 100%);
-  background: linear-gradient(135deg, rgba(7, 11, 18, 0.92), rgba(14, 21, 34, 0.88));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 8px 22px rgba(0, 0, 0, 0.55);
+  clip-path: polygon(10px 0, 100% 0, 100% 100%, 0 100%);
+  background-image:
+    linear-gradient(135deg, rgba(6, 10, 18, 0.93), rgba(14, 21, 34, 0.9)),
+    url('/art/hud-banner.jpg');
+  background-size: cover;
+  background-position: right center;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 8px 22px rgba(0, 0, 0, 0.58);
 }
 
 .rl-preview-backdrop {
@@ -90,17 +77,17 @@ body,
 }
 
 .rl-scroll::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.25);
+  background: rgba(148, 163, 184, 0.28);
   border-radius: 999px;
 }
 
 .rl-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(41, 197, 255, 0.45);
+  background: rgba(41, 197, 255, 0.5);
 }
 
 .hud-banner-bg {
   background-image:
-    linear-gradient(180deg, rgba(7, 11, 18, 0.35) 0%, rgba(7, 11, 18, 0.92) 100%),
+    linear-gradient(180deg, rgba(7, 11, 18, 0.35) 0%, rgba(7, 11, 18, 0.94) 100%),
     url('/art/hud-banner.jpg');
   background-size: cover;
   background-position: center;

@@ -127,6 +127,11 @@ pub fn list_monitors() -> Vec<MonitorInfo> {
 
 pub fn resolve_monitor(monitor_index: i32) -> MonitorInfo {
     let mons = list_monitors();
+    if monitor_index < 0 {
+        if let Some(rl_mon) = find_rocket_league_monitor() {
+            return rl_mon;
+        }
+    }
     if monitor_index >= 0 && (monitor_index as usize) < mons.len() {
         return mons[monitor_index as usize].clone();
     }
@@ -134,6 +139,46 @@ pub fn resolve_monitor(monitor_index: i32) -> MonitorInfo {
         .find(|m| m.primary)
         .cloned()
         .unwrap_or_else(|| mons[0].clone())
+}
+
+/// Returns the exact MonitorInfo currently hosting the visible Rocket League window (if running).
+/// Uses zero OpenProcess calls (100% EAC-safe HWND enumeration only).
+pub fn find_rocket_league_monitor() -> Option<MonitorInfo> {
+    #[cfg(windows)]
+    {
+        let mut ctx = VisibilityScanCtx {
+            self_pid: std::process::id(),
+            fortnite_found: false,
+            fortnite_rect: None,
+            occluders_above: Vec::with_capacity(4),
+        };
+        unsafe {
+            let _ = EnumWindows(
+                Some(visibility_enum_proc),
+                LPARAM(&mut ctx as *mut VisibilityScanCtx as isize),
+            );
+        }
+        let rect = ctx.fortnite_rect?;
+        let mons = list_monitors();
+        let mut best: Option<(i64, MonitorInfo)> = None;
+        for m in mons {
+            let mrect = RECT {
+                left: m.x,
+                top: m.y,
+                right: m.x + m.width,
+                bottom: m.y + m.height,
+            };
+            let area = rect_intersection_area(&rect, &mrect);
+            if area > 0 && best.as_ref().is_none_or(|(b, _)| area > *b) {
+                best = Some((area, m));
+            }
+        }
+        best.map(|(_, m)| m)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

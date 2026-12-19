@@ -1,4 +1,13 @@
-import type { AppSettings, MonitorInfo, OcrStatus, PlayerMmrRecord, PlaylistKey, SessionState } from './types';
+import type {
+  AppSettings,
+  MonitorInfo,
+  OcrStatus,
+  PlayerMmrRecord,
+  PlaylistKey,
+  ScoreboardSnapshot,
+  SessionState,
+  SystemTelemetryStatus,
+} from './types';
 
 export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -30,6 +39,8 @@ export const bridge = {
   close: () => invokeSafe<void>('window_close'),
   listMonitors: () => invokeSafe<MonitorInfo[]>('rl_list_monitors'),
   ocrStatus: () => invokeSafe<OcrStatus>('rl_ocr_status'),
+  getSystemStatus: () => invokeSafe<SystemTelemetryStatus>('rl_get_system_status'),
+  getSnapshot: () => invokeSafe<ScoreboardSnapshot | null>('rl_get_snapshot'),
   setAutoScan: (enabled: boolean, monitorIndex: number) =>
     invokeSafe<{ ok: boolean; autoScan: boolean; monitorLabel: string }>('rl_set_auto_scan', {
       enabled,
@@ -38,6 +49,8 @@ export const bridge = {
   triggerScan: (monitorIndex: number) =>
     invokeSafe<{ ok: boolean }>('rl_trigger_scan', { monitorIndex }),
   setApiKey: (apiKey: string | null) => invokeSafe<{ ok: boolean }>('rl_set_api_key', { apiKey }),
+  setMmrServer: (baseUrl: string | null) =>
+    invokeSafe<{ ok: boolean }>('rl_set_mmr_server', { baseUrl }),
   lookupPlayer: (name: string, platform?: string, apiKey?: string, forceRefresh = false) =>
     invokeSafe<PlayerMmrRecord>('rl_lookup_player', {
       name,
@@ -49,6 +62,8 @@ export const bridge = {
   getSession: () => invokeSafe<SessionState>('rl_get_session'),
   recordResult: (playlist: PlaylistKey, won: boolean) =>
     invokeSafe<SessionState>('rl_record_result', { playlist, won }),
+  adjustRecord: (playlist: PlaylistKey, deltaWins: number, deltaLosses: number) =>
+    invokeSafe<SessionState>('rl_adjust_record', { playlist, deltaWins, deltaLosses }),
   resetSession: () => invokeSafe<SessionState>('rl_reset_session'),
   openExternal: (url: string) => invokeSafe<{ ok: boolean }>('app_open_external', { url }),
 };

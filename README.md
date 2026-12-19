@@ -1,29 +1,35 @@
-# BoostRead — Rocket League MMR HUD
+# BoostRead — External Rocket League MMR & Session HUD
 
-Visual-only, always-on-top Rocket League MMR overlay built with **Tauri v2 + Rust + local PaddleOCR (PP-OCRv4 ONNX)** — zero game injection.
+Always-on-top, transparent, click-through Windows companion overlay for Rocket League that displays live MMR, Peak/High MMR, custom club colors, and per-mode session records automatically — with **zero game injection, zero memory reading, and zero modification of game files** (100% Easy Anti-Cheat safe).
 
-## Key Features
-- **Zero-Button Auto-Scanning (ON by default):** Watches Rocket League externally (`GDI BitBlt`) and automatically scans the scoreboard whenever it appears (or when you naturally tap `Tab`).
-- **Auto Playlist Detection:** Reads the scoreboard header (with player-count fallback) to lock onto the active mode — **Competitive 1v1 / 2v2 / 3v3**, **Casual**, **Rumble**, **Hoops**, **Dropshot**, **Snow Day**, and **Tournament**.
-- **All Playlists View (`F10`):** Click any player in the compact overlay to inspect all of their playlist ratings, ranks, divisions, peak MMR, matches played, and win streaks.
-- **Persistent Cache:** Caches lookups locally in `%APPDATA%\rocket-league-mmr-hud\mmr-cache.json` so lobbies stay instant and friendly to rate limits.
-- **Global Hotkeys:**
-  - `F8` — Toggle **Click-Through** lock
-  - `F9` — Optional manual force re-scan
-  - `F10` — Toggle **Compact HUD** ↔ **Full Deck**
+## How It Works
 
-## Tracker Network API Key (Optional)
-Tracker Network may block anonymous requests (`403`) or rate-limit lookups. Open **Full Deck (`F10`) → Settings** to add a personal TRN API Key (stored locally on your PC).
+1. **Official Rocket League Stats API (`127.0.0.1:49123`)** — Reads live match telemetry (`UpdateState`, `MatchCreated`, `MatchEnded`, `MatchDestroyed`) natively streamed by Rocket League when `TAStatsAPI.ini` is enabled. Provides exact player platform IDs (`Steam|...`, `Epic|...`, `XboxOne|...`, `PS4|...`, `Switch|...`), exact team assignments, custom club hex colors, exact playlist IDs across all modes, automatic late-joiner fill-in, and `MatchGuid`-deduplicated win/loss detection.
+2. **Read-Only `Launch.log` Sync** — Detects your local account ID (`Steam|...|0` / `Epic|...|0`) so your team is always on the left wing and opponents on the right wing.
+3. **Live Multi-Platform MMR Engine (`mmr-api-v2` + Steam XML + Local Peak History + Optional RapidAPI)**
+   - Live current MMR, Rank, and Division across all playlists via `https://mmr.kmdw.dev` (free, zero API key, ~250ms, customizable server URL in Settings).
+   - Free Steam vanity/profile resolution via official Steam Community XML.
+   - Persistent local Peak MMR history (`HI`) tracked per exact `PrimaryId` across matches & sessions.
+   - Optional RapidAPI (`rocket-league1.p.rapidapi.com`) key in Settings for external all-time Peak MMR (`PK`), Games Played, Win Streak, and manual Epic/PSN/Xbox username lookups.
+4. **Calibrated Visual OCR Fallback (PaddleOCR ONNX)** — Automatically activates only if Stats API isn't connected, watching the right-side pre-match lobby panel, Tab scoreboard (filtering titles/clan tags), custom score-box colors, and confirmed victory/defeat banners.
 
-## Development
+## Controls & Hotkeys
+
+- **`F10`** — Toggle between minimal top-bar score wings and Full Breakdown Deck (`Esc` closes Deck).
+- **`F8`** — Toggle click-through lock in HUD mode.
+- **`F9`** — Trigger manual visual scan fallback.
+
+## Dual-Monitor Support
+
+Defaults to **Auto (Follow Rocket League Window)** using exact Win32 physical pixel coordinates so mixed-resolution / negative-coordinate dual-monitor setups (e.g., `1920x1080` primary + `2560x1440` secondary) align cleanly without DPI drift.
+
+## Build & Test
+
 ```bash
 npm install
 npm run lint
 npm test
 npm run build
-npm run tauri:dev
-```
-Rust tests:
-```bash
-cd src-tauri && cargo test
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo build --release --manifest-path src-tauri/Cargo.toml
 ```

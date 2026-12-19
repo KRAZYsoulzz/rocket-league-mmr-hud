@@ -5,6 +5,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+const MAX_RECORDED_GUIDS: usize = 200;
+const MAX_RECENT_MATCHES: usize = 40;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistRecord {
@@ -16,10 +19,27 @@ pub struct PlaylistRecord {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SessionMatchSummary {
+    pub match_guid: Option<String>,
+    pub playlist: PlaylistKey,
+    pub won: bool,
+    pub my_score: Option<i32>,
+    pub opp_score: Option<i32>,
+    pub arena: Option<String>,
+    pub overtime: bool,
+    pub ended_at_sec: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionState {
     pub started_at_sec: u64,
     pub last_result_at_sec: u64,
     pub records: HashMap<String, PlaylistRecord>,
+    #[serde(default)]
+    pub recorded_match_guids: Vec<String>,
+    #[serde(default)]
+    pub recent_matches: Vec<SessionMatchSummary>,
 }
 
 impl Default for SessionState {
@@ -28,6 +48,8 @@ impl Default for SessionState {
             started_at_sec: now_sec(),
             last_result_at_sec: 0,
             records: HashMap::new(),
+            recorded_match_guids: Vec::new(),
+            recent_matches: Vec::new(),
         }
     }
 }
@@ -55,7 +77,7 @@ pub fn save_session(state: &SessionState) {
     }
 }
 
-fn playlist_id(playlist: PlaylistKey) -> &'static str {
+pub fn playlist_id_key(playlist: PlaylistKey) -> &'static str {
     match playlist {
         PlaylistKey::Ranked1v1 => "ranked_1v1",
         PlaylistKey::Ranked2v2 => "ranked_2v2",
@@ -70,18 +92,36 @@ fn playlist_id(playlist: PlaylistKey) -> &'static str {
     }
 }
 
-pub fn record_match_result(
+/// Records a match outcome with strict MatchGuid deduplication (and optional cooldown for OCR fallback).
+#[allow(clippy::too_many_arguments)]
+pub fn record_match_result_detailed(
     state: &mut SessionState,
     playlist: PlaylistKey,
     won: bool,
+    match_guid: Option<&str>,
+    my_score: Option<i32>,
+    opp_score: Option<i32>,
+    arena: Option<&str>,
+    overtime: bool,
     enforce_cooldown: bool,
 ) -> bool {
+    let clean_guid = match_guid.map(str::trim).filter(|g| !g.is_empty());
+    if let Some(guid) = clean_guid {
+        if state
+            .recorded_match_guids
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(guid))
+        {
+            return false;
+        }
+    }
+
     let now = now_sec();
-    if enforce_cooldown && now.saturating_sub(state.last_result_at_sec) < 25 {
+    if enforce_cooldown && clean_guid.is_none() && now.saturating_sub(state.last_result_at_sec) < 40 {
         return false;
     }
 
-    let key = playlist_id(playlist).to_string();
+    let key = playlist_id_key(playlist).to_string();
     let entry = state.records.entry(key).or_default();
     if won {
         entry.wins = entry.wins.saturating_add(1);
@@ -90,9 +130,92 @@ pub fn record_match_result(
         entry.losses = entry.losses.saturating_add(1);
         entry.streak = if entry.streak <= 0 { entry.streak - 1 } else { -1 };
     }
+
+    if let Some(guid) = clean_guid {
+        state.recorded_match_guids.push(guid.to_string());
+        if state.recorded_match_guids.len() > MAX_RECORDED_GUIDS {
+            let excess = state.recorded_match_guids.len() - MAX_RECORDED_GUIDS;
+            state.recorded_match_guids.drain(..excess);
+        }
+    }
+
+    state.recent_matches.insert(
+        0,
+        SessionMatchSummary {
+            match_guid: clean_guid.map(|s| s.to_string()),
+            playlist,
+            won,
+            my_score,
+            opp_score,
+            arena: arena.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_string()),
+            overtime,
+            ended_at_sec: now,
+        },
+    );
+    if state.recent_matches.len() > MAX_RECENT_MATCHES {
+        state.recent_matches.truncate(MAX_RECENT_MATCHES);
+    }
+
     state.last_result_at_sec = now;
     save_session(state);
     true
+}
+
+pub fn record_match_result(
+    state: &mut SessionState,
+    playlist: PlaylistKey,
+    won: bool,
+    enforce_cooldown: bool,
+) -> bool {
+    record_match_result_detailed(
+        state,
+        playlist,
+        won,
+        None,
+        None,
+        None,
+        None,
+        false,
+        enforce_cooldown,
+    )
+}
+
+/// Manual adjustment (+1 or -1 wins/losses) from the F10 Breakdown Record tab.
+pub fn adjust_playlist_record(
+    state: &mut SessionState,
+    playlist: PlaylistKey,
+    delta_wins: i32,
+    delta_losses: i32,
+) {
+    let key = playlist_id_key(playlist).to_string();
+    let entry = state.records.entry(key).or_default();
+    if delta_wins > 0 {
+        entry.wins = entry.wins.saturating_add(delta_wins as u32);
+        entry.streak = if entry.streak >= 0 {
+            entry.streak + delta_wins
+        } else {
+            delta_wins
+        };
+    } else if delta_wins < 0 {
+        entry.wins = entry.wins.saturating_sub((-delta_wins) as u32);
+        if entry.streak > 0 {
+            entry.streak = (entry.streak + delta_wins).max(0);
+        }
+    }
+    if delta_losses > 0 {
+        entry.losses = entry.losses.saturating_add(delta_losses as u32);
+        entry.streak = if entry.streak <= 0 {
+            entry.streak - delta_losses
+        } else {
+            -delta_losses
+        };
+    } else if delta_losses < 0 {
+        entry.losses = entry.losses.saturating_sub((-delta_losses) as u32);
+        if entry.streak < 0 {
+            entry.streak = (entry.streak - delta_losses).min(0);
+        }
+    }
+    save_session(state);
 }
 
 pub fn reset_session(state: &mut SessionState) {
@@ -124,9 +247,42 @@ mod tests {
     }
 
     #[test]
-    fn enforces_duplicate_result_cooldown() {
+    fn deduplicates_by_match_guid() {
         let mut s = SessionState::default();
-        assert!(record_match_result(&mut s, PlaylistKey::Ranked3v3, true, true));
-        assert!(!record_match_result(&mut s, PlaylistKey::Ranked3v3, true, true));
+        assert!(record_match_result_detailed(
+            &mut s,
+            PlaylistKey::Ranked2v2,
+            true,
+            Some("GUID-ABC-123"),
+            Some(3),
+            Some(1),
+            Some("Mannfield"),
+            false,
+            true
+        ));
+        assert!(!record_match_result_detailed(
+            &mut s,
+            PlaylistKey::Ranked2v2,
+            true,
+            Some("GUID-ABC-123"),
+            Some(3),
+            Some(1),
+            Some("Mannfield"),
+            false,
+            true
+        ));
+        assert_eq!(s.records["ranked_2v2"].wins, 1);
+        assert_eq!(s.recent_matches.len(), 1);
+    }
+
+    #[test]
+    fn supports_manual_adjustments() {
+        let mut s = SessionState::default();
+        adjust_playlist_record(&mut s, PlaylistKey::Ranked3v3, 2, 0);
+        adjust_playlist_record(&mut s, PlaylistKey::Ranked3v3, -1, 1);
+        let r3 = &s.records["ranked_3v3"];
+        assert_eq!(r3.wins, 1);
+        assert_eq!(r3.losses, 1);
+        assert_eq!(r3.streak, -1);
     }
 }

@@ -1,14 +1,26 @@
-use crate::capture::{capture_rect_rgba, check_fortnite_visibility_on_monitor, resolve_monitor};
-use crate::mmr::{lookup_player_mmr, PlayerMmrRecord};
+use crate::capture::{
+    capture_rect_rgba, check_fortnite_visibility_on_monitor, find_rocket_league_monitor,
+    resolve_monitor,
+};
+use crate::log_reader::{read_current_launch_log, LocalLogInfo};
+use crate::mmr::{
+    lookup_player_mmr_with_id, remember_player_identity, LookupOptions, PlayerMmrRecord,
+    DEFAULT_MMR_API_BASE,
+};
 use crate::ocr::{detect_rgba, get_status};
 use crate::scoreboard::{
     crop_rgba_norm, detect_match_result, parse_ingame_scoreboard_crop, parse_right_lobby_panel,
-    ParsedScoreboard, PlaylistKey,
+    sample_score_box_club_colors, split_clan_tag, ParsedScoreboard, PlaylistKey, TeamSide,
 };
-use crate::session::{load_session, record_match_result, SessionState};
+use crate::session::{load_session, record_match_result_detailed, SessionState};
+use crate::stats_api::{
+    inspect_stats_api_ini, is_ignored_practice_playlist, is_recordable_online_playlist,
+    run_stats_api_loop, LiveMatchState, StatsApiStatus, StatsEvent,
+};
 use crate::storage::append_diag_log;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,10 +31,23 @@ use tauri::{AppHandle, Emitter};
 pub struct PlayerLiveEntry {
     pub raw_name: String,
     pub lookup_name: String,
+    #[serde(default)]
+    pub primary_id: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
     pub clan_tag: Option<String>,
-    pub team: String,
+    pub team: String, // "blue" (left / my team) | "orange" (right / opponent)
     pub confidence: f32,
     pub mmr: Option<PlayerMmrRecord>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamTheme {
+    pub name: String,
+    pub primary_color: String,
+    pub secondary_color: Option<String>,
+    pub score: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,18 +58,92 @@ pub struct ScoreboardSnapshot {
     pub playlist_source: String,
     pub header_text: String,
     pub lobby_signature: String,
+    #[serde(default)]
+    pub match_guid: Option<String>,
+    #[serde(default)]
+    pub arena: Option<String>,
+    #[serde(default)]
+    pub left_team: TeamTheme,
+    #[serde(default)]
+    pub right_team: TeamTheme,
+    #[serde(default)]
+    pub in_match: bool,
     pub scanned_at_ms: u64,
     pub players: Vec<PlayerLiveEntry>,
     pub status_note: String,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemTelemetryStatus {
+    pub stats_api: StatsApiStatus,
+    pub local_player_name: Option<String>,
+    pub local_primary_id: Option<String>,
+    pub active_source: String, // "stats_api" | "visual_ocr" | "idle"
+    pub rl_running: bool,
+    pub rl_monitor_label: String,
+}
+
 struct WatcherConfig {
-    api_key: Option<String>,
+    mmr_api_base: Option<String>,
+    rapidapi_key: Option<String>,
     auto_scan: bool,
     last_lobby_sig: String,
     last_playlist: Option<PlaylistKey>,
     current_players: Vec<PlayerLiveEntry>,
+    last_snapshot: Option<ScoreboardSnapshot>,
+    local_log: LocalLogInfo,
+    stats_status: StatsApiStatus,
+    active_match_guid: Option<String>,
+    active_my_team_num: u8,
+    active_playlist_id: i64,
+    active_is_online: bool,
+    active_is_replay: bool,
+    active_arena: String,
+    active_overtime: bool,
+    active_scores: (i32, i32),
+    active_source: String,
+    rl_running: bool,
+    rl_monitor_label: String,
+}
+
+impl Default for WatcherConfig {
+    fn default() -> Self {
+        let (ini_found, enabled_in_ini, configured_port) = inspect_stats_api_ini();
+        let local_log = read_current_launch_log();
+        if let (Some(ref name), Some(ref pid)) = (&local_log.local_player_name, &local_log.local_primary_id) {
+            remember_player_identity(name, pid);
+        }
+        Self {
+            mmr_api_base: Some(DEFAULT_MMR_API_BASE.to_string()),
+            rapidapi_key: None,
+            auto_scan: true,
+            last_lobby_sig: String::new(),
+            last_playlist: None,
+            current_players: Vec::new(),
+            last_snapshot: None,
+            local_log,
+            stats_status: StatsApiStatus {
+                ini_found,
+                enabled_in_ini,
+                configured_port,
+                connected: false,
+                in_match: false,
+                last_event: None,
+            },
+            active_match_guid: None,
+            active_my_team_num: 0,
+            active_playlist_id: -1,
+            active_is_online: false,
+            active_is_replay: false,
+            active_arena: String::new(),
+            active_overtime: false,
+            active_scores: (0, 0),
+            active_source: "idle".into(),
+            rl_running: false,
+            rl_monitor_label: String::new(),
+        }
+    }
 }
 
 pub struct WatcherController {
@@ -52,6 +151,7 @@ pub struct WatcherController {
     monitor_index: Arc<AtomicI32>,
     manual_scan_flag: Arc<AtomicBool>,
     tab_hint_until_ms: Arc<AtomicU64>,
+    stats_in_match: Arc<AtomicBool>,
     config: Arc<Mutex<WatcherConfig>>,
     pub session: Arc<Mutex<SessionState>>,
 }
@@ -60,16 +160,11 @@ impl Default for WatcherController {
     fn default() -> Self {
         Self {
             running: Arc::new(AtomicBool::new(false)),
-            monitor_index: Arc::new(AtomicI32::new(0)),
+            monitor_index: Arc::new(AtomicI32::new(-1)), // -1 = Auto-follow Rocket League monitor
             manual_scan_flag: Arc::new(AtomicBool::new(false)),
             tab_hint_until_ms: Arc::new(AtomicU64::new(0)),
-            config: Arc::new(Mutex::new(WatcherConfig {
-                api_key: None,
-                auto_scan: true,
-                last_lobby_sig: String::new(),
-                last_playlist: None,
-                current_players: Vec::new(),
-            })),
+            stats_in_match: Arc::new(AtomicBool::new(false)),
+            config: Arc::new(Mutex::new(WatcherConfig::default())),
             session: Arc::new(Mutex::new(load_session())),
         }
     }
@@ -82,19 +177,74 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn default_left_theme() -> TeamTheme {
+    TeamTheme {
+        name: "BLUE".into(),
+        primary_color: "#29C5FF".into(),
+        secondary_color: Some("#0D6EFD".into()),
+        score: None,
+    }
+}
+
+fn default_right_theme() -> TeamTheme {
+    TeamTheme {
+        name: "ORANGE".into(),
+        primary_color: "#FF7A1A".into(),
+        secondary_color: Some("#C2410C".into()),
+        score: None,
+    }
+}
+
+fn empty_idle_snapshot(note: &str) -> ScoreboardSnapshot {
+    ScoreboardSnapshot {
+        playlist: "unknown".into(),
+        playlist_label: "Waiting for Match".into(),
+        playlist_source: "none".into(),
+        header_text: String::new(),
+        lobby_signature: String::new(),
+        match_guid: None,
+        arena: None,
+        left_team: default_left_theme(),
+        right_team: default_right_theme(),
+        in_match: false,
+        scanned_at_ms: now_ms(),
+        players: Vec::new(),
+        status_note: note.into(),
+    }
+}
+
+fn playlist_key_to_wire(pl: PlaylistKey) -> String {
+    serde_json::to_value(pl)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "unknown".into())
+}
+
 impl WatcherController {
     pub fn set_api_key(&self, api_key: Option<String>) {
-        let mut cfg = self.config.lock().unwrap();
-        cfg.api_key = api_key.filter(|s| !s.trim().is_empty());
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.rapidapi_key = api_key.filter(|s| !s.trim().is_empty());
+    }
+
+    pub fn set_mmr_api_base(&self, base_url: Option<String>) {
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.mmr_api_base = base_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(DEFAULT_MMR_API_BASE.to_string()));
+    }
+
+    pub fn lookup_options(&self) -> LookupOptions {
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        LookupOptions {
+            mmr_api_base: cfg.mmr_api_base.clone(),
+            rapidapi_key: cfg.rapidapi_key.clone(),
+        }
     }
 
     pub fn set_auto_scan(&self, enabled: bool) {
-        let mut cfg = self.config.lock().unwrap();
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.auto_scan = enabled;
-    }
-
-    pub fn is_auto_scan(&self) -> bool {
-        self.config.lock().unwrap().auto_scan
     }
 
     pub fn set_monitor_index(&self, idx: i32) {
@@ -120,9 +270,30 @@ impl WatcherController {
     }
 
     pub fn reset_lobby_memory(&self) {
-        let mut cfg = self.config.lock().unwrap();
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.last_lobby_sig.clear();
         cfg.current_players.clear();
+        cfg.active_match_guid = None;
+    }
+
+    pub fn current_snapshot(&self) -> Option<ScoreboardSnapshot> {
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_snapshot
+            .clone()
+    }
+
+    pub fn system_status(&self) -> SystemTelemetryStatus {
+        let cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        SystemTelemetryStatus {
+            stats_api: cfg.stats_status.clone(),
+            local_player_name: cfg.local_log.local_player_name.clone(),
+            local_primary_id: cfg.local_log.local_primary_id.clone(),
+            active_source: cfg.active_source.clone(),
+            rl_running: cfg.rl_running,
+            rl_monitor_label: cfg.rl_monitor_label.clone(),
+        }
     }
 
     pub fn start(&self, app: AppHandle, monitor_index: i32) {
@@ -131,183 +302,339 @@ impl WatcherController {
             return;
         }
 
-        let running = self.running.clone();
-        let mon_idx = self.monitor_index.clone();
-        let manual = self.manual_scan_flag.clone();
-        let tab_hint = self.tab_hint_until_ms.clone();
-        let config = self.config.clone();
-        let session = self.session.clone();
+        // Thread 1: Official Rocket League Stats API TCP stream (zero injection, zero memory reading)
+        {
+            let running = self.running.clone();
+            let config = self.config.clone();
+            let session = self.session.clone();
+            let stats_in_match = self.stats_in_match.clone();
+            let app_stats = app.clone();
 
-        std::thread::Builder::new()
-            .name("rl-auto-watcher".into())
-            .spawn(move || {
-                let mut last_ocr_at = Instant::now() - Duration::from_secs(10);
-                let mut last_rl_state: Option<bool> = None;
+            let port = std::env::var("RL_STATS_API_PORT")
+                .ok()
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or_else(|| {
+                    config
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .stats_status
+                        .configured_port
+                });
 
-                while running.load(Ordering::Relaxed) {
-                    let is_manual = manual.swap(false, Ordering::SeqCst);
-                    let hint_ts = tab_hint.load(Ordering::Relaxed);
-                    let hint_ready = hint_ts > 0 && now_ms() >= hint_ts;
-                    if hint_ready {
-                        tab_hint.store(0, Ordering::SeqCst);
-                    }
+            std::thread::Builder::new()
+                .name("rl-stats-stream".into())
+                .spawn(move || {
+                    append_diag_log(
+                        "info",
+                        "stats_api",
+                        &format!("Starting official Stats API listener on 127.0.0.1:{port}"),
+                        None,
+                    );
+                    run_stats_api_loop(port, running, move |event| {
+                        handle_stats_event(&app_stats, &config, &session, &stats_in_match, event);
+                    });
+                })
+                .ok();
+        }
 
-                    let auto_enabled = config.lock().unwrap().auto_scan;
-                    let idx = mon_idx.load(Ordering::Relaxed);
-                    let mon = resolve_monitor(idx);
+        // Thread 2: Auto-monitor follower + Launch.log sync + Visual OCR fallback (only when Stats API isn't in match)
+        {
+            let running = self.running.clone();
+            let mon_idx = self.monitor_index.clone();
+            let manual = self.manual_scan_flag.clone();
+            let tab_hint = self.tab_hint_until_ms.clone();
+            let stats_in_match = self.stats_in_match.clone();
+            let config = self.config.clone();
+            let session = self.session.clone();
 
-                    let vis = check_fortnite_visibility_on_monitor(&mon);
-                    let rl_active = vis.fortnite_on_monitor && vis.center_visible;
-                    if last_rl_state != Some(rl_active) {
-                        last_rl_state = Some(rl_active);
-                        let _ = app.emit(
-                            "rl:game-status",
-                            json!({
-                                "present": vis.fortnite_found,
-                                "foreground": rl_active,
-                                "monitorLabel": mon.label,
-                            }),
-                        );
-                    }
+            std::thread::Builder::new()
+                .name("rl-visual-watcher".into())
+                .spawn(move || {
+                    let mut last_ocr_at = Instant::now() - Duration::from_secs(10);
+                    let mut last_log_sync = Instant::now() - Duration::from_secs(10);
+                    let mut last_rl_state: Option<bool> = None;
+                    let mut last_attached_mon_id: Option<i64> = None;
+                    let mut pending_result_votes: Option<(bool, u8)> = None;
 
-                    // Skip background polling when RL isn't focused unless user hit F9
-                    if !is_manual && (!auto_enabled || !rl_active) {
-                        std::thread::sleep(Duration::from_millis(380));
-                        continue;
-                    }
+                    while running.load(Ordering::Relaxed) {
+                        let is_manual = manual.swap(false, Ordering::SeqCst);
+                        let hint_ts = tab_hint.load(Ordering::Relaxed);
+                        let hint_ready = hint_ts > 0 && now_ms() >= hint_ts;
+                        if hint_ready {
+                            tab_hint.store(0, Ordering::SeqCst);
+                        }
 
-                    // Respect cooldown between automatic OCR passes
-                    if !is_manual && !hint_ready && last_ocr_at.elapsed() < Duration::from_millis(900) {
-                        std::thread::sleep(Duration::from_millis(160));
-                        continue;
-                    }
+                        // Refresh read-only Launch.log every 4s for local identity & playlist
+                        if last_log_sync.elapsed() >= Duration::from_secs(4) {
+                            last_log_sync = Instant::now();
+                            let log_info = read_current_launch_log();
+                            if let (Some(ref name), Some(ref pid)) =
+                                (&log_info.local_player_name, &log_info.local_primary_id)
+                            {
+                                remember_player_identity(name, pid);
+                            }
+                            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                            cfg.local_log = log_info;
+                        }
 
-                    if !get_status().ready {
-                        std::thread::sleep(Duration::from_millis(300));
-                        continue;
-                    }
+                        let idx = mon_idx.load(Ordering::Relaxed);
+                        let mon = resolve_monitor(idx);
+                        let vis = check_fortnite_visibility_on_monitor(&mon);
+                        let rl_active = vis.fortnite_on_monitor && vis.center_visible;
 
-                    // Capture full monitor frame (external GDI BitBlt — zero injection)
-                    let Some(rgba) = capture_rect_rgba(mon.x, mon.y, mon.width, mon.height) else {
-                        std::thread::sleep(Duration::from_millis(450));
-                        continue;
-                    };
-
-                    let w = mon.width as usize;
-                    let h = mon.height as usize;
-
-                    // Strict, single-source watcher:
-                    // - Before lock: ONLY read the right-side match-start lobby panel (Server: / READY).
-                    // - After lock:  ONLY watch the cropped center banner for VICTORY / DEFEAT.
-                    let lobby_locked = !config.lock().unwrap().last_lobby_sig.is_empty();
-                    let min_interval = if lobby_locked {
-                        Duration::from_secs(6)
-                    } else {
-                        Duration::from_millis(1200)
-                    };
-                    if !is_manual && !hint_ready && last_ocr_at.elapsed() < min_interval {
-                        std::thread::sleep(Duration::from_millis(260));
-                        continue;
-                    }
-
-                    last_ocr_at = Instant::now();
-                    let _ = app.emit("rl:scan-state", json!({ "scanning": true }));
-
-                    if !lobby_locked || is_manual || hint_ready {
-                        // Target 1: Right-side match-start panel (Server: / READY)
-                        let mut found_match = false;
-                        if let Some((crop, cw, ch)) = crop_rgba_norm(&rgba, w, h, 0.72, 0.30, 1.0, 0.78) {
-                            let lobby_ocr = detect_rgba(&crop, cw, ch);
-                            if lobby_ocr.ok {
-                                if let Some(lobby) = parse_right_lobby_panel(
-                                    &lobby_ocr.texts,
-                                    lobby_ocr.resized_image_width,
-                                    lobby_ocr.resized_image_height,
-                                ) {
-                                    found_match = true;
-                                    let (prev_sig, api_key) = {
-                                        let mut cfg = config.lock().unwrap();
-                                        cfg.last_playlist = Some(lobby.playlist);
-                                        (cfg.last_lobby_sig.clone(), cfg.api_key.clone())
-                                    };
-                                    if is_manual || lobby.lobby_signature != prev_sig {
-                                        if !lobby.has_incoming {
-                                            config.lock().unwrap().last_lobby_sig =
-                                                lobby.lobby_signature.clone();
-                                        }
-                                        let synthetic = ParsedScoreboard {
-                                            playlist: lobby.playlist,
-                                            playlist_label: lobby.playlist.label().to_string(),
-                                            playlist_source: "match_start_panel".to_string(),
-                                            players: lobby.players,
-                                            header_text: String::new(),
-                                            lobby_signature: lobby.lobby_signature,
-                                        };
-                                        emit_and_merge_scoreboard(&app, &config, synthetic, api_key);
-                                    }
+                        // Auto-follow Rocket League across dual monitors (1920x1080 + 2560x1440)
+                        if idx < 0 {
+                            if let Some(rl_mon) = find_rocket_league_monitor() {
+                                if last_attached_mon_id != Some(rl_mon.id) {
+                                    last_attached_mon_id = Some(rl_mon.id);
+                                    let _ = app.emit(
+                                        "rl:auto-monitor-changed",
+                                        json!({
+                                            "monitorId": rl_mon.id,
+                                            "monitorIndex": rl_mon.index,
+                                            "label": rl_mon.label,
+                                        }),
+                                    );
+                                    crate::reposition_hud_if_in_hud_mode(&app, rl_mon.index as i32);
                                 }
                             }
                         }
 
-                        // Target 2: In-game Tab / Replay scoreboard (merges any missing players!)
-                        if !found_match {
+                        {
+                            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                            cfg.rl_running = vis.fortnite_found;
+                            cfg.rl_monitor_label = mon.label.clone();
+                        }
+
+                        if last_rl_state != Some(rl_active) {
+                            last_rl_state = Some(rl_active);
+                            let _ = app.emit(
+                                "rl:game-status",
+                                json!({
+                                    "present": vis.fortnite_found,
+                                    "foreground": rl_active,
+                                    "monitorLabel": mon.label,
+                                }),
+                            );
+                            emit_system_status(&app, &config);
+                        }
+
+                        // If official Stats API is streaming the active match, skip OCR completely (0% OCR CPU!)
+                        if stats_in_match.load(Ordering::Relaxed) && !is_manual {
+                            pending_result_votes = None;
+                            std::thread::sleep(Duration::from_millis(550));
+                            continue;
+                        }
+
+                        let auto_enabled = config.lock().unwrap_or_else(|e| e.into_inner()).auto_scan;
+                        if !is_manual && (!auto_enabled || !rl_active) {
+                            std::thread::sleep(Duration::from_millis(450));
+                            continue;
+                        }
+
+                        if !get_status().ready {
+                            std::thread::sleep(Duration::from_millis(350));
+                            continue;
+                        }
+
+                        let lobby_locked = !config
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .last_lobby_sig
+                            .is_empty();
+                        let min_interval = if lobby_locked {
+                            Duration::from_secs(4)
+                        } else {
+                            Duration::from_millis(1200)
+                        };
+                        if !is_manual && !hint_ready && last_ocr_at.elapsed() < min_interval {
+                            std::thread::sleep(Duration::from_millis(220));
+                            continue;
+                        }
+
+                        let Some(rgba) = capture_rect_rgba(mon.x, mon.y, mon.width, mon.height) else {
+                            std::thread::sleep(Duration::from_millis(450));
+                            continue;
+                        };
+
+                        let w = mon.width as usize;
+                        let h = mon.height as usize;
+                        last_ocr_at = Instant::now();
+                        let _ = app.emit("rl:scan-state", json!({ "scanning": true }));
+
+                        if !lobby_locked || is_manual || hint_ready {
+                            let (left_hex, right_hex) = sample_score_box_club_colors(&rgba, w, h);
+                            let mut found_match = false;
+
+                            // Visual Target 1: Pre-match right-side lobby panel (Server: / READY)
                             if let Some((crop, cw, ch)) =
-                                crop_rgba_norm(&rgba, w, h, 0.25, 0.30, 0.72, 0.72)
+                                crop_rgba_norm(&rgba, w, h, 0.72, 0.30, 1.0, 0.78)
                             {
-                                let sb_ocr = detect_rgba(&crop, cw, ch);
-                                if sb_ocr.ok {
-                                    if let Some(parsed) = parse_ingame_scoreboard_crop(
-                                        &sb_ocr.texts,
-                                        sb_ocr.resized_image_width,
-                                        sb_ocr.resized_image_height,
+                                let lobby_ocr = detect_rgba(&crop, cw, ch);
+                                if lobby_ocr.ok {
+                                    if let Some(lobby) = parse_right_lobby_panel(
+                                        &lobby_ocr.texts,
+                                        lobby_ocr.resized_image_width,
+                                        lobby_ocr.resized_image_height,
                                     ) {
                                         found_match = true;
-                                        let (prev_sig, api_key) = {
-                                            let mut cfg = config.lock().unwrap();
-                                            cfg.last_playlist = Some(parsed.playlist);
-                                            (cfg.last_lobby_sig.clone(), cfg.api_key.clone())
+                                        let (prev_sig, log_pl, opts) = {
+                                            let mut cfg =
+                                                config.lock().unwrap_or_else(|e| e.into_inner());
+                                            let pl = if cfg.local_log.active_playlist != PlaylistKey::Unknown {
+                                                cfg.local_log.active_playlist
+                                            } else {
+                                                lobby.playlist
+                                            };
+                                            cfg.last_playlist = Some(pl);
+                                            cfg.active_source = "visual_ocr".into();
+                                            (
+                                                cfg.last_lobby_sig.clone(),
+                                                pl,
+                                                LookupOptions {
+                                                    mmr_api_base: cfg.mmr_api_base.clone(),
+                                                    rapidapi_key: cfg.rapidapi_key.clone(),
+                                                },
+                                            )
                                         };
-                                        if is_manual || parsed.lobby_signature != prev_sig {
-                                            config.lock().unwrap().last_lobby_sig =
-                                                parsed.lobby_signature.clone();
-                                            emit_and_merge_scoreboard(&app, &config, parsed, api_key);
+                                        if is_manual || lobby.lobby_signature != prev_sig {
+                                            if !lobby.has_incoming {
+                                                config
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .last_lobby_sig = lobby.lobby_signature.clone();
+                                            }
+                                            let synthetic = ParsedScoreboard {
+                                                playlist: log_pl,
+                                                playlist_label: log_pl.label().to_string(),
+                                                playlist_source: "match_start_panel".to_string(),
+                                                players: lobby.players,
+                                                header_text: String::new(),
+                                                lobby_signature: lobby.lobby_signature,
+                                            };
+                                            emit_and_merge_ocr_scoreboard(
+                                                &app,
+                                                &config,
+                                                synthetic,
+                                                opts,
+                                                left_hex.clone(),
+                                                right_hex.clone(),
+                                            );
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        if !found_match && is_manual {
-                            let _ = app.emit(
-                                "rl:scan-note",
-                                json!({ "note": "Waiting for match-start panel or Tab scoreboard." }),
-                            );
-                        }
-                    } else if let Some((crop, cw, ch)) =
-                        crop_rgba_norm(&rgba, w, h, 0.22, 0.10, 0.78, 0.48)
-                    {
-                        let banner_ocr = detect_rgba(&crop, cw, ch);
-                        if banner_ocr.ok {
-                            if let Some(won) = detect_match_result(&banner_ocr.texts) {
-                                let pl = {
-                                    let mut cfg = config.lock().unwrap();
-                                    cfg.last_lobby_sig.clear();
-                                    cfg.current_players.clear();
-                                    cfg.last_playlist.unwrap_or(PlaylistKey::Ranked2v2)
-                                };
-                                let mut sess = session.lock().unwrap();
-                                if record_match_result(&mut sess, pl, won, true) {
-                                    let _ = app.emit("rl:session-update", sess.clone());
+                            // Visual Target 2: In-game Tab scoreboard (merges missing players only!)
+                            if !found_match {
+                                if let Some((crop, cw, ch)) =
+                                    crop_rgba_norm(&rgba, w, h, 0.25, 0.30, 0.72, 0.72)
+                                {
+                                    let sb_ocr = detect_rgba(&crop, cw, ch);
+                                    if sb_ocr.ok {
+                                        if let Some(mut parsed) = parse_ingame_scoreboard_crop(
+                                            &sb_ocr.texts,
+                                            sb_ocr.resized_image_width,
+                                            sb_ocr.resized_image_height,
+                                        ) {
+                                            found_match = true;
+                                            let (prev_sig, opts) = {
+                                                let mut cfg = config
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner());
+                                                if parsed.playlist_source == "player_count"
+                                                    && cfg.local_log.active_playlist
+                                                        != PlaylistKey::Unknown
+                                                {
+                                                    parsed.playlist = cfg.local_log.active_playlist;
+                                                    parsed.playlist_label =
+                                                        parsed.playlist.label().to_string();
+                                                    parsed.playlist_source = "launch_log".into();
+                                                }
+                                                cfg.last_playlist = Some(parsed.playlist);
+                                                cfg.active_source = "visual_ocr".into();
+                                                (
+                                                    cfg.last_lobby_sig.clone(),
+                                                    LookupOptions {
+                                                        mmr_api_base: cfg.mmr_api_base.clone(),
+                                                        rapidapi_key: cfg.rapidapi_key.clone(),
+                                                    },
+                                                )
+                                            };
+                                            if is_manual || parsed.lobby_signature != prev_sig {
+                                                config
+                                                    .lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .last_lobby_sig =
+                                                    parsed.lobby_signature.clone();
+                                                emit_and_merge_ocr_scoreboard(
+                                                    &app, &config, parsed, opts, left_hex,
+                                                    right_hex,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !found_match && is_manual {
+                                let _ = app.emit(
+                                    "rl:scan-note",
+                                    json!({ "note": "No pre-match lobby or Tab scoreboard visible." }),
+                                );
+                            }
+                        } else if let Some((crop, cw, ch)) =
+                            crop_rgba_norm(&rgba, w, h, 0.22, 0.10, 0.78, 0.48)
+                        {
+                            // Require 2 consecutive matching VICTORY/DEFEAT reads to prevent false positives
+                            let banner_ocr = detect_rgba(&crop, cw, ch);
+                            if banner_ocr.ok {
+                                if let Some(won) = detect_match_result(&banner_ocr.texts) {
+                                    let votes = match pending_result_votes {
+                                        Some((prev_won, c)) if prev_won == won => c.saturating_add(1),
+                                        _ => 1,
+                                    };
+                                    pending_result_votes = Some((won, votes));
+                                    if votes >= 2 {
+                                        pending_result_votes = None;
+                                        let (pl, guid) = {
+                                            let mut cfg =
+                                                config.lock().unwrap_or_else(|e| e.into_inner());
+                                            cfg.last_lobby_sig.clear();
+                                            cfg.current_players.clear();
+                                            (
+                                                cfg.last_playlist.unwrap_or(PlaylistKey::Ranked2v2),
+                                                cfg.local_log.active_match_guid.clone(),
+                                            )
+                                        };
+                                        let mut sess =
+                                            session.lock().unwrap_or_else(|e| e.into_inner());
+                                        if record_match_result_detailed(
+                                            &mut sess,
+                                            pl,
+                                            won,
+                                            guid.as_deref(),
+                                            None,
+                                            None,
+                                            None,
+                                            false,
+                                            true,
+                                        ) {
+                                            let _ = app.emit("rl:session-update", sess.clone());
+                                        }
+                                    }
+                                } else {
+                                    pending_result_votes = None;
                                 }
                             }
                         }
-                    }
 
-                    let _ = app.emit("rl:scan-state", json!({ "scanning": false }));
-                    std::thread::sleep(Duration::from_millis(280));
-                }
-            })
-            .ok();
+                        let _ = app.emit("rl:scan-state", json!({ "scanning": false }));
+                        std::thread::sleep(Duration::from_millis(260));
+                    }
+                })
+                .ok();
+        }
     }
 
     pub fn stop(&self) {
@@ -315,16 +642,463 @@ impl WatcherController {
     }
 }
 
-fn emit_and_merge_scoreboard(
+fn emit_system_status(app: &AppHandle, config: &Arc<Mutex<WatcherConfig>>) {
+    let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+    let status = SystemTelemetryStatus {
+        stats_api: cfg.stats_status.clone(),
+        local_player_name: cfg.local_log.local_player_name.clone(),
+        local_primary_id: cfg.local_log.local_primary_id.clone(),
+        active_source: cfg.active_source.clone(),
+        rl_running: cfg.rl_running,
+        rl_monitor_label: cfg.rl_monitor_label.clone(),
+    };
+    drop(cfg);
+    let _ = app.emit("rl:system-status", status);
+}
+
+fn handle_stats_event(
+    app: &AppHandle,
+    config: &Arc<Mutex<WatcherConfig>>,
+    session: &Arc<Mutex<SessionState>>,
+    stats_in_match: &Arc<AtomicBool>,
+    event: StatsEvent,
+) {
+    match event {
+        StatsEvent::Connected => {
+            {
+                let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.stats_status.connected = true;
+                cfg.stats_status.last_event = Some("Connected".into());
+            }
+            append_diag_log("info", "stats_api", "Connected to Rocket League Stats API", None);
+            emit_system_status(app, config);
+        }
+        StatsEvent::Disconnected => {
+            stats_in_match.store(false, Ordering::SeqCst);
+            {
+                let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.stats_status.connected = false;
+                cfg.stats_status.in_match = false;
+                cfg.stats_status.last_event = Some("Disconnected".into());
+                cfg.active_source = "idle".into();
+            }
+            emit_system_status(app, config);
+        }
+        StatsEvent::MatchCreated => {
+            let log_info = read_current_launch_log();
+            {
+                let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.local_log = log_info;
+                cfg.stats_status.in_match = true;
+                cfg.stats_status.last_event = Some("MatchCreated".into());
+                cfg.active_source = "stats_api".into();
+            }
+            stats_in_match.store(true, Ordering::SeqCst);
+            emit_system_status(app, config);
+        }
+        StatsEvent::MatchDestroyed => {
+            stats_in_match.store(false, Ordering::SeqCst);
+            let idle = empty_idle_snapshot("Match ended — ready for next match.");
+            {
+                let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.stats_status.in_match = false;
+                cfg.stats_status.last_event = Some("MatchDestroyed".into());
+                cfg.active_match_guid = None;
+                cfg.last_lobby_sig.clear();
+                cfg.current_players.clear();
+                cfg.last_snapshot = Some(idle.clone());
+                cfg.active_source = "idle".into();
+            }
+            let _ = app.emit("rl:scoreboard-update", &idle);
+            emit_system_status(app, config);
+        }
+        StatsEvent::MatchEnded { winner_team_num } => {
+            let (is_online, is_replay, pl_id, pl_key, guid, my_team, scores, arena, overtime) = {
+                let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.stats_status.last_event = Some("MatchEnded".into());
+                (
+                    cfg.active_is_online,
+                    cfg.active_is_replay,
+                    cfg.active_playlist_id,
+                    cfg.last_playlist.unwrap_or(PlaylistKey::Unknown),
+                    cfg.active_match_guid.clone(),
+                    cfg.active_my_team_num,
+                    cfg.active_scores,
+                    cfg.active_arena.clone(),
+                    cfg.active_overtime,
+                )
+            };
+
+            if is_online && !is_replay && is_recordable_online_playlist(pl_id) {
+                let won = match winner_team_num {
+                    Some(w) => Some(w == my_team),
+                    None if scores.0 != scores.1 => Some(scores.0 > scores.1),
+                    None => None,
+                };
+                if let Some(did_win) = won {
+                    let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+                    if record_match_result_detailed(
+                        &mut sess,
+                        pl_key,
+                        did_win,
+                        guid.as_deref(),
+                        Some(scores.0),
+                        Some(scores.1),
+                        Some(&arena),
+                        overtime,
+                        true,
+                    ) {
+                        append_diag_log(
+                            "info",
+                            "session",
+                            &format!(
+                                "Recorded {} {} ({}-{})",
+                                pl_key.label(),
+                                if did_win { "WIN" } else { "LOSS" },
+                                scores.0,
+                                scores.1
+                            ),
+                            Some(&json!({ "matchGuid": guid })),
+                        );
+                        let _ = app.emit("rl:session-update", sess.clone());
+                    }
+                }
+            }
+            emit_system_status(app, config);
+        }
+        StatsEvent::UpdateState(state) => {
+            process_stats_update_state(app, config, stats_in_match, state);
+        }
+    }
+}
+
+fn process_stats_update_state(
+    app: &AppHandle,
+    config: &Arc<Mutex<WatcherConfig>>,
+    stats_in_match: &Arc<AtomicBool>,
+    state: LiveMatchState,
+) {
+    // Ignore practice/training/offline/workshop completely
+    if is_ignored_practice_playlist(state.playlist_id) {
+        stats_in_match.store(false, Ordering::SeqCst);
+        return;
+    }
+
+    stats_in_match.store(true, Ordering::SeqCst);
+
+    // Filter out AI bots and record verified identities
+    let humans: Vec<_> = state.players.iter().filter(|p| !p.is_bot).collect();
+    for p in &humans {
+        let (_tag, clean) = split_clan_tag(&p.name);
+        remember_player_identity(&clean, &p.primary_id);
+        remember_player_identity(&p.name, &p.primary_id);
+    }
+
+    // Determine which TeamNum is the local player's team (left wing)
+    let my_team_num = {
+        let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        humans
+            .iter()
+            .find(|p| cfg.local_log.matches_local_player(&p.primary_id, &p.name))
+            .map(|p| p.team_num)
+            .or_else(|| {
+                state.target_shortcut.and_then(|sc| {
+                    humans
+                        .iter()
+                        .find(|p| p.shortcut == sc)
+                        .map(|p| p.team_num)
+                })
+            })
+            .unwrap_or(0)
+    };
+    let opp_team_num = if my_team_num == 0 { 1 } else { 0 };
+
+    let my_team_raw = state
+        .teams
+        .iter()
+        .find(|t| t.team_num == my_team_num)
+        .unwrap_or(&state.teams[0]);
+    let opp_team_raw = state
+        .teams
+        .iter()
+        .find(|t| t.team_num == opp_team_num)
+        .unwrap_or(&state.teams[1]);
+
+    let left_theme = TeamTheme {
+        name: my_team_raw.name.clone(),
+        primary_color: my_team_raw
+            .color_primary
+            .clone()
+            .unwrap_or_else(|| if my_team_num == 0 { "#29C5FF".into() } else { "#FF7A1A".into() }),
+        secondary_color: my_team_raw.color_secondary.clone(),
+        score: Some(my_team_raw.score),
+    };
+    let right_theme = TeamTheme {
+        name: opp_team_raw.name.clone(),
+        primary_color: opp_team_raw
+            .color_primary
+            .clone()
+            .unwrap_or_else(|| if opp_team_num == 0 { "#29C5FF".into() } else { "#FF7A1A".into() }),
+        secondary_color: opp_team_raw.color_secondary.clone(),
+        score: Some(opp_team_raw.score),
+    };
+
+    // Build stable lobby signature from MatchGuid + sorted human PrimaryIds + TeamNums
+    let mut sig_parts: Vec<String> = humans
+        .iter()
+        .map(|p| format!("{}:{}", p.team_num, p.primary_id.to_ascii_lowercase()))
+        .collect();
+    sig_parts.sort();
+    let guid_key = if state.match_guid.is_empty() {
+        format!("local-{}", state.playlist_id)
+    } else {
+        state.match_guid.clone()
+    };
+    let lobby_sig = format!("stats|{}|{}|{}", guid_key, state.playlist_id, sig_parts.join(","));
+
+    let (need_lookup, opts, existing_by_pid, prev_match_changed) = {
+        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        let match_changed = cfg.active_match_guid.as_deref() != Some(guid_key.as_str());
+        if match_changed {
+            cfg.current_players.clear();
+            cfg.active_match_guid = Some(guid_key.clone());
+        }
+        cfg.active_my_team_num = my_team_num;
+        cfg.active_playlist_id = state.playlist_id;
+        cfg.active_is_online = state.is_online;
+        cfg.active_is_replay = state.is_replay;
+        cfg.active_arena = state.arena.clone();
+        cfg.active_overtime = state.is_overtime;
+        cfg.active_scores = (my_team_raw.score, opp_team_raw.score);
+        cfg.last_playlist = Some(state.playlist);
+        cfg.stats_status.in_match = true;
+        cfg.stats_status.last_event = Some("UpdateState".into());
+        cfg.active_source = "stats_api".into();
+
+        // Check if roster, colors, or match changed — skip redundant 30Hz emissions!
+        let sig_changed = cfg.last_lobby_sig != lobby_sig;
+        let colors_changed = cfg.last_snapshot.as_ref().is_none_or(|s| {
+            s.left_team.primary_color != left_theme.primary_color
+                || s.right_team.primary_color != right_theme.primary_color
+                || s.left_team.score != left_theme.score
+                || s.right_team.score != right_theme.score
+        });
+
+        if !sig_changed && !colors_changed {
+            return;
+        }
+
+        if !sig_changed && colors_changed {
+            if let Some(ref mut snap) = cfg.last_snapshot {
+                snap.left_team = left_theme;
+                snap.right_team = right_theme;
+                snap.scanned_at_ms = now_ms();
+                let updated = snap.clone();
+                drop(cfg);
+                let _ = app.emit("rl:scoreboard-update", &updated);
+            }
+            return;
+        }
+
+        cfg.last_lobby_sig = lobby_sig.clone();
+        let existing: HashMap<String, Option<PlayerMmrRecord>> = cfg
+            .current_players
+            .iter()
+            .filter_map(|p| {
+                p.primary_id
+                    .as_ref()
+                    .map(|pid| (pid.to_ascii_lowercase(), p.mmr.clone()))
+            })
+            .collect();
+        let opts = LookupOptions {
+            mmr_api_base: cfg.mmr_api_base.clone(),
+            rapidapi_key: cfg.rapidapi_key.clone(),
+        };
+        (true, opts, existing, match_changed)
+    };
+
+    if !need_lookup || humans.is_empty() {
+        return;
+    }
+
+    // Build ordered entries: left team (my_team_num) first, right team second
+    let mut entries: Vec<PlayerLiveEntry> = Vec::with_capacity(humans.len());
+    for target_team in [my_team_num, opp_team_num] {
+        for p in humans.iter().filter(|p| p.team_num == target_team) {
+            let (clan_tag, clean_name) = split_clan_tag(&p.name);
+            let pid_low = p.primary_id.to_ascii_lowercase();
+            let reused = existing_by_pid.get(&pid_low).cloned().flatten();
+            entries.push(PlayerLiveEntry {
+                raw_name: p.name.clone(),
+                lookup_name: clean_name,
+                primary_id: Some(p.primary_id.clone()),
+                platform: p.platform.clone(),
+                clan_tag,
+                team: if target_team == my_team_num {
+                    "blue".into()
+                } else {
+                    "orange".into()
+                },
+                confidence: 1.0,
+                mmr: reused,
+            });
+        }
+    }
+
+    let resolved_playlist = if state.playlist != PlaylistKey::Unknown {
+        state.playlist
+    } else {
+        config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_log
+            .active_playlist
+    };
+
+    let missing_count = entries.iter().filter(|e| e.mmr.is_none()).count();
+    let mut snapshot = ScoreboardSnapshot {
+        playlist: playlist_key_to_wire(resolved_playlist),
+        playlist_label: resolved_playlist.label().to_string(),
+        playlist_source: "stats_api".into(),
+        header_text: format!("{} · {}", resolved_playlist.label(), state.arena),
+        lobby_signature: lobby_sig,
+        match_guid: if state.match_guid.is_empty() {
+            None
+        } else {
+            Some(state.match_guid.clone())
+        },
+        arena: if state.arena.is_empty() {
+            None
+        } else {
+            Some(state.arena.clone())
+        },
+        left_team: left_theme,
+        right_team: right_theme,
+        in_match: true,
+        scanned_at_ms: now_ms(),
+        players: entries,
+        status_note: if missing_count > 0 {
+            format!(
+                "Live {} ({} players) — fetching {} MMR...",
+                resolved_playlist.short_label(),
+                humans.len(),
+                missing_count
+            )
+        } else {
+            format!("Live {} ready.", resolved_playlist.short_label())
+        },
+    };
+
+    if prev_match_changed {
+        let summary: Vec<String> = snapshot
+            .players
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}:{}[{}]",
+                    p.team,
+                    p.lookup_name,
+                    p.primary_id.as_deref().unwrap_or("?")
+                )
+            })
+            .collect();
+        append_diag_log(
+            "info",
+            "stats_api",
+            &format!("Live match detected: {} ({})", resolved_playlist.label(), guid_key),
+            Some(&json!({ "players": summary })),
+        );
+    }
+
+    // Emit instant roster + custom club colors right away
+    {
+        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.last_snapshot = Some(snapshot.clone());
+    }
+    let _ = app.emit("rl:scoreboard-update", &snapshot);
+
+    if missing_count == 0 {
+        return;
+    }
+
+    // Fetch ONLY missing players in parallel (typically resolves entire lobby in ~0.3s!)
+    let to_fetch: Vec<(usize, String, Option<String>, Option<String>)> = snapshot
+        .players
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.mmr.is_none())
+        .map(|(i, p)| {
+            (
+                i,
+                p.lookup_name.clone(),
+                p.primary_id.clone(),
+                p.platform.clone(),
+            )
+        })
+        .collect();
+
+    let results: Vec<(usize, PlayerMmrRecord)> = std::thread::scope(|s| {
+        let handles: Vec<_> = to_fetch
+            .into_iter()
+            .map(|(idx, name, pid, plat)| {
+                let opts_ref = &opts;
+                s.spawn(move || {
+                    let rec = lookup_player_mmr_with_id(
+                        &name,
+                        pid.as_deref(),
+                        plat.as_deref(),
+                        opts_ref,
+                        false,
+                    );
+                    (idx, rec)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    for (idx, rec) in results {
+        if let Some(slot) = snapshot.players.get_mut(idx) {
+            if slot.platform.is_none() {
+                slot.platform = rec.platform.clone();
+            }
+            slot.mmr = Some(rec);
+        }
+    }
+
+    let ok_count = snapshot
+        .players
+        .iter()
+        .filter(|p| p.mmr.as_ref().is_some_and(|m| m.status == "ok"))
+        .count();
+    snapshot.status_note = if ok_count == snapshot.players.len() {
+        format!("Live MMR loaded for all {} players.", ok_count)
+    } else {
+        format!("Live MMR loaded for {}/{} players.", ok_count, snapshot.players.len())
+    };
+    snapshot.scanned_at_ms = now_ms();
+
+    {
+        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.current_players = snapshot.players.clone();
+        cfg.last_snapshot = Some(snapshot.clone());
+    }
+    let _ = app.emit("rl:scoreboard-update", &snapshot);
+}
+
+fn emit_and_merge_ocr_scoreboard(
     app: &AppHandle,
     config: &Arc<Mutex<WatcherConfig>>,
     parsed: ParsedScoreboard,
-    api_key: Option<String>,
+    opts: LookupOptions,
+    left_hex: Option<String>,
+    right_hex: Option<String>,
 ) {
-    // Reuse any already-resolved MMR records from earlier in this same match
-    // so catching a missing player off the Tab scoreboard never re-queries everyone.
-    let existing_by_name: std::collections::HashMap<String, Option<PlayerMmrRecord>> = {
-        let cfg = config.lock().unwrap();
+    let existing_by_name: HashMap<String, Option<PlayerMmrRecord>> = {
+        let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.current_players
             .iter()
             .map(|p| (p.lookup_name.to_ascii_lowercase(), p.mmr.clone()))
@@ -337,13 +1111,19 @@ fn emit_and_merge_scoreboard(
         .map(|p| {
             let key = p.lookup_name.to_ascii_lowercase();
             let reused_mmr = existing_by_name.get(&key).cloned().flatten();
+            let known_pid = crate::mmr::lookup_known_primary_id(&p.lookup_name);
+            let plat = known_pid
+                .as_deref()
+                .and_then(crate::stats_api::parse_platform_from_primary_id);
             PlayerLiveEntry {
                 raw_name: p.raw_name.clone(),
                 lookup_name: p.lookup_name.clone(),
+                primary_id: known_pid,
+                platform: plat,
                 clan_tag: p.clan_tag.clone(),
                 team: match p.team {
-                    crate::scoreboard::TeamSide::Blue => "blue".into(),
-                    crate::scoreboard::TeamSide::Orange => "orange".into(),
+                    TeamSide::Blue => "blue".into(),
+                    TeamSide::Orange => "orange".into(),
                 },
                 confidence: p.confidence,
                 mmr: reused_mmr,
@@ -351,65 +1131,102 @@ fn emit_and_merge_scoreboard(
         })
         .collect();
 
-    let names_summary: Vec<String> = parsed
-        .players
-        .iter()
-        .map(|p| format!("{:?}:{}", p.team, p.lookup_name))
-        .collect();
-    append_diag_log(
-        "info",
-        "scan",
-        &format!("Parsed {} ({})", parsed.playlist_label, parsed.playlist_source),
-        Some(&json!({ "players": names_summary, "sig": parsed.lobby_signature })),
-    );
+    let mut left_team = default_left_theme();
+    if let Some(hex) = left_hex {
+        left_team.primary_color = hex;
+    }
+    let mut right_team = default_right_theme();
+    if let Some(hex) = right_hex {
+        right_team.primary_color = hex;
+    }
 
     let mut snapshot = ScoreboardSnapshot {
-        playlist: serde_json::to_value(parsed.playlist)
-            .ok()
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_else(|| "unknown".into()),
+        playlist: playlist_key_to_wire(parsed.playlist),
         playlist_label: parsed.playlist_label.clone(),
         playlist_source: parsed.playlist_source.clone(),
         header_text: parsed.header_text.clone(),
         lobby_signature: parsed.lobby_signature.clone(),
+        match_guid: None,
+        arena: None,
+        left_team,
+        right_team,
+        in_match: true,
         scanned_at_ms: now_ms(),
         players: initial_players,
         status_note: format!(
-            "Detected {} ({} players) — looking up missing MMR...",
+            "Detected {} ({} players) — fetching missing MMR...",
             parsed.playlist_label,
             parsed.players.len()
         ),
     };
     let _ = app.emit("rl:scoreboard-update", &snapshot);
 
-    // Only query players that don't already have an MMR result this match
-    for entry in snapshot.players.iter_mut() {
-        if entry.mmr.is_some() {
-            continue;
-        }
-        let rec = lookup_player_mmr(&entry.lookup_name, None, api_key.as_deref(), false);
-        entry.mmr = Some(rec);
-    }
+    let to_fetch: Vec<(usize, String, Option<String>, Option<String>)> = snapshot
+        .players
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.mmr.is_none())
+        .map(|(i, p)| {
+            (
+                i,
+                p.lookup_name.clone(),
+                p.primary_id.clone(),
+                p.platform.clone(),
+            )
+        })
+        .collect();
 
-    config.lock().unwrap().current_players = snapshot.players.clone();
+    let results: Vec<(usize, PlayerMmrRecord)> = std::thread::scope(|s| {
+        let handles: Vec<_> = to_fetch
+            .into_iter()
+            .map(|(idx, name, pid, plat)| {
+                let opts_ref = &opts;
+                s.spawn(move || {
+                    let rec = lookup_player_mmr_with_id(
+                        &name,
+                        pid.as_deref(),
+                        plat.as_deref(),
+                        opts_ref,
+                        false,
+                    );
+                    (idx, rec)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
+    });
+
+    for (idx, rec) in results {
+        if let Some(slot) = snapshot.players.get_mut(idx) {
+            if slot.platform.is_none() {
+                slot.platform = rec.platform.clone();
+            }
+            if slot.primary_id.is_none() {
+                slot.primary_id = rec.primary_id.clone();
+            }
+            slot.mmr = Some(rec);
+        }
+    }
 
     let ok_count = snapshot
         .players
         .iter()
         .filter(|p| p.mmr.as_ref().is_some_and(|m| m.status == "ok"))
         .count();
-    let needs_key = snapshot
-        .players
-        .iter()
-        .any(|p| p.mmr.as_ref().is_some_and(|m| m.status == "needs_api_key"));
-
-    snapshot.status_note = if needs_key {
-        "Add a TRN API key in Settings for live Tracker lookups.".into()
-    } else if ok_count == snapshot.players.len() {
+    snapshot.status_note = if ok_count == snapshot.players.len() {
         format!("Live MMR loaded for all {} players.", ok_count)
     } else {
-        format!("Loaded {}/{} players.", ok_count, snapshot.players.len())
+        format!("Loaded {}/{} players (enable Stats API for instant 100% IDs).", ok_count, snapshot.players.len())
     };
     snapshot.scanned_at_ms = now_ms();
+
+    {
+        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.current_players = snapshot.players.clone();
+        cfg.last_snapshot = Some(snapshot.clone());
+    }
     let _ = app.emit("rl:scoreboard-update", &snapshot);
 }

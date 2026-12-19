@@ -42,6 +42,14 @@ pub fn mmr_cache_file() -> PathBuf {
     data_dir().join("mmr-cache.json")
 }
 
+pub fn player_peaks_file() -> PathBuf {
+    data_dir().join("player-peaks.json")
+}
+
+pub fn known_players_file() -> PathBuf {
+    data_dir().join("known-players.json")
+}
+
 pub fn bounds_file() -> PathBuf {
     data_dir().join("window-bounds.json")
 }

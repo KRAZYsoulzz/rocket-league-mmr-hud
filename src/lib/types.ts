@@ -19,15 +19,18 @@ export interface PlaylistRating {
   tierName: string;
   divisionName: string;
   peakRating?: number | null;
+  peakSource?: 'tracker' | 'observed' | string | null;
   matchesPlayed?: number | null;
   winStreak?: number | null;
 }
 
 export interface PlayerMmrRecord {
   lookupName: string;
+  primaryId?: string | null;
   platform?: string | null;
-  status: 'ok' | 'not_found' | 'rate_limited' | 'blocked' | 'needs_api_key' | 'error';
+  status: 'ok' | 'not_found' | 'rate_limited' | 'needs_id_or_key' | 'error' | string;
   error?: string | null;
+  provider?: string | null;
   playlists: PlaylistRating[];
   fetchedAtSec: number;
   fromCache: boolean;
@@ -36,10 +39,19 @@ export interface PlayerMmrRecord {
 export interface PlayerLiveEntry {
   rawName: string;
   lookupName: string;
+  primaryId?: string | null;
+  platform?: string | null;
   clanTag?: string | null;
   team: TeamSide;
   confidence: number;
   mmr?: PlayerMmrRecord | null;
+}
+
+export interface TeamTheme {
+  name: string;
+  primaryColor: string;
+  secondaryColor?: string | null;
+  score?: number | null;
 }
 
 export interface ScoreboardSnapshot {
@@ -48,6 +60,11 @@ export interface ScoreboardSnapshot {
   playlistSource: string;
   headerText: string;
   lobbySignature: string;
+  matchGuid?: string | null;
+  arena?: string | null;
+  leftTeam: TeamTheme;
+  rightTeam: TeamTheme;
+  inMatch: boolean;
   scannedAtMs: number;
   players: PlayerLiveEntry[];
   statusNote: string;
@@ -63,8 +80,10 @@ export interface MonitorInfo {
 
 export interface AppSettings {
   autoScan: boolean;
+  /** -1 = Auto (follow Rocket League monitor), >= 0 = explicit monitor index */
   monitorIndex: number;
-  trnApiKey: string;
+  mmrApiBase: string;
+  rapidApiKey: string;
   opacity: number;
   showPeak: boolean;
   showDivision: boolean;
@@ -79,14 +98,45 @@ export interface OcrStatus {
   engine: string;
 }
 
+export interface StatsApiStatus {
+  iniFound: boolean;
+  enabledInIni: boolean;
+  configuredPort: number;
+  connected: boolean;
+  inMatch: boolean;
+  lastEvent?: string | null;
+}
+
+export interface SystemTelemetryStatus {
+  statsApi: StatsApiStatus;
+  localPlayerName?: string | null;
+  localPrimaryId?: string | null;
+  activeSource: 'stats_api' | 'visual_ocr' | 'idle' | string;
+  rlRunning: boolean;
+  rlMonitorLabel: string;
+}
+
 export interface PlaylistRecord {
   wins: number;
   losses: number;
   streak: number;
 }
 
+export interface SessionMatchSummary {
+  matchGuid?: string | null;
+  playlist: PlaylistKey;
+  won: boolean;
+  myScore?: number | null;
+  oppScore?: number | null;
+  arena?: string | null;
+  overtime: boolean;
+  endedAtSec: number;
+}
+
 export interface SessionState {
   startedAtSec: number;
   lastResultAtSec: number;
   records: Record<string, PlaylistRecord>;
+  recordedMatchGuids?: string[];
+  recentMatches?: SessionMatchSummary[];
 }

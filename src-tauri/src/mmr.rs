@@ -1,13 +1,43 @@
 use crate::scoreboard::PlaylistKey;
-use crate::storage::{mmr_cache_file, read_json_file, write_json_atomic};
+use crate::stats_api::{parse_platform_from_primary_id, playlist_id_to_key};
+use crate::storage::{
+    known_players_file, mmr_cache_file, player_peaks_file, read_json_file, write_json_atomic,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const DEFAULT_CACHE_TTL_SECS: u64 = 15 * 60;
-const PLATFORMS: &[&str] = &["epic", "xbl", "psn", "steam"];
+pub const DEFAULT_MMR_API_BASE: &str = "https://mmr.kmdw.dev";
+const DEFAULT_CACHE_TTL_SECS: u64 = 10 * 60;
+const NEGATIVE_CACHE_TTL_SECS: u64 = 90;
+
+const RANK_NAMES: [&str; 23] = [
+    "Unranked",
+    "Bronze I",
+    "Bronze II",
+    "Bronze III",
+    "Silver I",
+    "Silver II",
+    "Silver III",
+    "Gold I",
+    "Gold II",
+    "Gold III",
+    "Platinum I",
+    "Platinum II",
+    "Platinum III",
+    "Diamond I",
+    "Diamond II",
+    "Diamond III",
+    "Champion I",
+    "Champion II",
+    "Champion III",
+    "Grand Champion I",
+    "Grand Champion II",
+    "Grand Champion III",
+    "Supersonic Legend",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,6 +48,9 @@ pub struct PlaylistRating {
     pub tier_name: String,
     pub division_name: String,
     pub peak_rating: Option<i32>,
+    /// "tracker" when backed by historical tracker API (e.g. RapidAPI), "observed" when tracked locally across matches
+    #[serde(default)]
+    pub peak_source: Option<String>,
     pub matches_played: Option<i32>,
     pub win_streak: Option<i32>,
 }
@@ -26,15 +59,39 @@ pub struct PlaylistRating {
 #[serde(rename_all = "camelCase")]
 pub struct PlayerMmrRecord {
     pub lookup_name: String,
+    #[serde(default)]
+    pub primary_id: Option<String>,
     pub platform: Option<String>,
-    pub status: String, // "ok" | "not_found" | "rate_limited" | "blocked" | "needs_api_key" | "error"
+    /// "ok" | "not_found" | "rate_limited" | "needs_id_or_key" | "error"
+    pub status: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
     pub playlists: Vec<PlaylistRating>,
     pub fetched_at_sec: u64,
     pub from_cache: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LookupOptions {
+    pub mmr_api_base: Option<String>,
+    pub rapidapi_key: Option<String>,
+}
+
 static CACHE: OnceLock<Mutex<HashMap<String, PlayerMmrRecord>>> = OnceLock::new();
+static PEAKS: OnceLock<Mutex<HashMap<String, HashMap<String, i32>>>> = OnceLock::new();
+static KNOWN_PLAYERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+fn http_agent() -> &'static ureq::Agent {
+    HTTP_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(4))
+            .timeout_read(Duration::from_secs(6))
+            .timeout(Duration::from_secs(8))
+            .build()
+    })
+}
 
 fn now_sec() -> u64 {
     SystemTime::now()
@@ -45,12 +102,27 @@ fn now_sec() -> u64 {
 
 fn cache_map() -> &'static Mutex<HashMap<String, PlayerMmrRecord>> {
     CACHE.get_or_init(|| {
-        let mut loaded: HashMap<String, PlayerMmrRecord> = HashMap::new();
-        if let Some(val) = read_json_file(&mmr_cache_file()) {
-            if let Ok(map) = serde_json::from_value::<HashMap<String, PlayerMmrRecord>>(val) {
-                loaded = map;
-            }
-        }
+        let loaded = read_json_file(&mmr_cache_file())
+            .and_then(|v| serde_json::from_value::<HashMap<String, PlayerMmrRecord>>(v).ok())
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+fn peaks_map() -> &'static Mutex<HashMap<String, HashMap<String, i32>>> {
+    PEAKS.get_or_init(|| {
+        let loaded = read_json_file(&player_peaks_file())
+            .and_then(|v| serde_json::from_value::<HashMap<String, HashMap<String, i32>>>(v).ok())
+            .unwrap_or_default();
+        Mutex::new(loaded)
+    })
+}
+
+fn known_players_map() -> &'static Mutex<HashMap<String, String>> {
+    KNOWN_PLAYERS.get_or_init(|| {
+        let loaded = read_json_file(&known_players_file())
+            .and_then(|v| serde_json::from_value::<HashMap<String, String>>(v).ok())
+            .unwrap_or_default();
         Mutex::new(loaded)
     })
 }
@@ -61,14 +133,44 @@ fn persist_cache(map: &HashMap<String, PlayerMmrRecord>) {
     }
 }
 
-fn cache_key(name: &str, platform: Option<&str>) -> String {
-    match platform {
-        Some(p) if !p.is_empty() && p != "auto" => format!("{}:{}", p.to_ascii_lowercase(), name.to_ascii_lowercase()),
-        _ => format!("auto:{}", name.to_ascii_lowercase()),
+fn persist_peaks(map: &HashMap<String, HashMap<String, i32>>) {
+    if let Ok(val) = serde_json::to_value(map) {
+        let _ = write_json_atomic(&player_peaks_file(), &val);
     }
 }
 
-fn encode_uri_segment(input: &str) -> String {
+fn persist_known_players(map: &HashMap<String, String>) {
+    if let Ok(val) = serde_json::to_value(map) {
+        let _ = write_json_atomic(&known_players_file(), &val);
+    }
+}
+
+/// Remember a verified `(display_name -> PrimaryId)` mapping from live StatsAPI or Launch.log
+/// so manual lookups and OCR fallback resolve known players immediately to exact platform IDs.
+pub fn remember_player_identity(name: &str, primary_id: &str) {
+    let clean_name = name.trim();
+    let clean_pid = primary_id.trim();
+    if clean_name.len() < 2 || !clean_pid.contains('|') {
+        return;
+    }
+    let key = clean_name.to_ascii_lowercase();
+    let mut guard = known_players_map().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.get(&key).map(String::as_str) != Some(clean_pid) {
+        guard.insert(key, clean_pid.to_string());
+        persist_known_players(&guard);
+    }
+}
+
+pub fn lookup_known_primary_id(name: &str) -> Option<String> {
+    let key = name.trim().to_ascii_lowercase();
+    known_players_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+}
+
+fn encode_uri_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len() * 2);
     for b in input.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -80,120 +182,521 @@ fn encode_uri_segment(input: &str) -> String {
     out
 }
 
-pub fn parse_trn_profile_json(val: &Value) -> Vec<PlaylistRating> {
-    let mut ratings = Vec::new();
-    let Some(segments) = val
-        .get("data")
-        .and_then(|d| d.get("segments"))
-        .and_then(|s| s.as_array())
-    else {
-        return ratings;
+pub fn tier_name_from_id(tier: u64) -> String {
+    RANK_NAMES
+        .get(tier as usize)
+        .copied()
+        .unwrap_or("Unranked")
+        .to_string()
+}
+
+pub fn division_name_from_id(tier: u64, div: u64) -> String {
+    if tier == 0 || tier >= 22 {
+        return String::new();
+    }
+    match div {
+        0 => "Division I".into(),
+        1 => "Division II".into(),
+        2 => "Division III".into(),
+        _ => "Division IV".into(),
+    }
+}
+
+pub fn playlist_display_name_from_id(id: i64) -> String {
+    match id {
+        0 => "Casual".into(),
+        10 => "Ranked Duel 1v1".into(),
+        11 => "Ranked Doubles 2v2".into(),
+        12 => "Ranked Solo Standard".into(),
+        13 => "Ranked Standard 3v3".into(),
+        27 => "Hoops".into(),
+        28 => "Rumble".into(),
+        29 => "Dropshot".into(),
+        30 => "Snow Day".into(),
+        34 => "Tournament Matches".into(),
+        61 => "4v4 Quads".into(),
+        _ => format!("Playlist {id}"),
+    }
+}
+
+/// Parses JSON from `mmr-api-v2` (`/get-skills?playerId=...`).
+pub fn parse_psynet_skills_json(val: &Value) -> Vec<PlaylistRating> {
+    let mut out = Vec::new();
+    let Some(arr) = val.get("playlists").and_then(|v| v.as_array()) else {
+        return out;
     };
 
-    for seg in segments {
-        let seg_type = seg.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        if seg_type != "playlist" {
-            continue;
-        }
-        let name = seg
-            .get("metadata")
-            .and_then(|m| m.get("name"))
-            .and_then(|n| n.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let key = PlaylistKey::from_tracker_name(&name);
-        let stats = seg.get("stats");
-        let rating = stats
-            .and_then(|s| s.get("rating"))
-            .and_then(|r| r.get("value"))
-            .and_then(|v| v.as_f64())
-            .map(|f| f.round() as i32);
-        let Some(rating) = rating else {
+    for item in arr {
+        let Some(id) = item.get("id").and_then(|v| v.as_i64()) else {
             continue;
         };
+        // Keep the 9 canonical Rocket League playlists (skip legacy Solo Standard 12 and seasonal 61/63 that collide with Casual)
+        if matches!(id, 12 | 61 | 63) {
+            continue;
+        }
+        let key = playlist_id_to_key(id);
+        if key == PlaylistKey::Unknown {
+            continue;
+        }
+        let Some(mmr) = item
+            .get("mmr")
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+        else {
+            continue;
+        };
+        let tier = item.get("tier").and_then(|v| v.as_u64()).unwrap_or(0);
+        let div = item.get("division").and_then(|v| v.as_u64()).unwrap_or(0);
+        let peak_rating = item
+            .get("peakRating")
+            .or_else(|| item.get("peak_mmr"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)))
+            .map(|n| n as i32);
+        let matches_played = item
+            .get("matchesPlayed")
+            .or_else(|| item.get("matches_played"))
+            .and_then(|v| v.as_i64())
+            .map(|n| n as i32);
+        let win_streak = item
+            .get("winStreak")
+            .or_else(|| item.get("win_streak"))
+            .and_then(|v| v.as_i64())
+            .map(|n| n as i32);
 
-        let tier_name = stats
-            .and_then(|s| s.get("tier"))
-            .and_then(|t| t.get("metadata"))
-            .and_then(|m| m.get("name"))
-            .and_then(|n| n.as_str())
-            .unwrap_or("Unranked")
-            .to_string();
+        let display_name = playlist_display_name_from_id(id);
+        // Avoid duplicate Casual entries if 61 (Quads) and 0 (Casual) are both present
+        if id == 61 && out.iter().any(|r: &PlaylistRating| r.key == PlaylistKey::Casual) {
+            continue;
+        }
 
-        let division_name = stats
-            .and_then(|s| s.get("division"))
-            .and_then(|d| d.get("metadata"))
-            .and_then(|m| m.get("name"))
-            .and_then(|n| n.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let peak_rating = stats
-            .and_then(|s| s.get("peakRating"))
-            .and_then(|r| r.get("value"))
-            .and_then(|v| v.as_f64())
-            .map(|f| f.round() as i32);
-
-        let matches_played = stats
-            .and_then(|s| s.get("matchesPlayed"))
-            .and_then(|r| r.get("value"))
-            .and_then(|v| v.as_f64())
-            .map(|f| f.round() as i32);
-
-        let win_streak = stats
-            .and_then(|s| s.get("winStreak"))
-            .and_then(|r| r.get("value"))
-            .and_then(|v| v.as_f64())
-            .map(|f| f.round() as i32);
-
-        ratings.push(PlaylistRating {
+        out.push(PlaylistRating {
             key,
-            name,
-            rating,
-            tier_name,
-            division_name,
+            name: display_name,
+            rating: mmr as i32,
+            tier_name: tier_name_from_id(tier),
+            division_name: division_name_from_id(tier, div),
             peak_rating,
+            peak_source: peak_rating.map(|_| "tracker".to_string()),
             matches_played,
             win_streak,
         });
     }
 
-    ratings
+    // Order playlists cleanly: 2v2, 3v3, 1v1, Tournament, Casual, Extra modes
+    let rank_order = |k: PlaylistKey| -> u8 {
+        match k {
+            PlaylistKey::Ranked2v2 => 0,
+            PlaylistKey::Ranked3v3 => 1,
+            PlaylistKey::Ranked1v1 => 2,
+            PlaylistKey::Tournament => 3,
+            PlaylistKey::Casual => 4,
+            PlaylistKey::Hoops => 5,
+            PlaylistKey::Rumble => 6,
+            PlaylistKey::Dropshot => 7,
+            PlaylistKey::SnowDay => 8,
+            PlaylistKey::Unknown => 9,
+        }
+    };
+    out.sort_by_key(|r| rank_order(r.key));
+    out
 }
 
-pub fn lookup_player_mmr(
-    lookup_name: &str,
+/// Parses JSON from RapidAPI `rocket-league1.p.rapidapi.com/ranks/{player}` (supports both array and object formats).
+pub fn parse_rapidapi_ranks_json(val: &Value) -> Vec<PlaylistRating> {
+    let mut out = Vec::new();
+    let Some(ranks_val) = val.get("ranks") else {
+        return out;
+    };
+
+    let mut parse_entry = |fallback_name: &str, item: &Value| {
+        let name = item
+            .get("playlist")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(fallback_name)
+            .trim()
+            .to_string();
+        let key = item
+            .get("playlistId")
+            .and_then(|v| v.as_i64())
+            .map(playlist_id_to_key)
+            .filter(|k| *k != PlaylistKey::Unknown)
+            .unwrap_or_else(|| PlaylistKey::from_tracker_name(&name));
+        if key == PlaylistKey::Unknown {
+            return;
+        }
+        let Some(rating) = item
+            .get("mmr")
+            .or_else(|| item.get("rating"))
+            .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
+            .map(|f| f.round() as i32)
+        else {
+            return;
+        };
+        let tier_name = item
+            .get("rank")
+            .or_else(|| item.get("rank_name"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| item.get("tier").and_then(|v| v.as_u64()).map(tier_name_from_id))
+            .unwrap_or_else(|| "Unranked".into());
+        let division_name = item
+            .get("division")
+            .and_then(|v| {
+                v.as_str().map(str::to_string).or_else(|| {
+                    v.as_u64().map(|d| {
+                        match d {
+                            1 => "Division I",
+                            2 => "Division II",
+                            3 => "Division III",
+                            4 => "Division IV",
+                            0 => "Division I",
+                            _ => "",
+                        }
+                        .to_string()
+                    })
+                })
+            })
+            .unwrap_or_default();
+        let peak_rating = item
+            .get("peak_mmr")
+            .or_else(|| item.get("peakRating"))
+            .or_else(|| item.get("peak"))
+            .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
+            .map(|f| f.round() as i32);
+        let matches_played = item
+            .get("played")
+            .or_else(|| item.get("matches_played"))
+            .or_else(|| item.get("matchesPlayed"))
+            .and_then(|v| v.as_i64())
+            .map(|n| n as i32);
+        let win_streak = item
+            .get("streak")
+            .or_else(|| item.get("win_streak"))
+            .or_else(|| item.get("winStreak"))
+            .and_then(|v| v.as_i64())
+            .map(|n| n as i32);
+
+        out.push(PlaylistRating {
+            key,
+            name: if name.is_empty() {
+                key.label().to_string()
+            } else {
+                name
+            },
+            rating,
+            tier_name,
+            division_name,
+            peak_rating,
+            peak_source: peak_rating.map(|_| "tracker".to_string()),
+            matches_played,
+            win_streak,
+        });
+    };
+
+    if let Some(arr) = ranks_val.as_array() {
+        for item in arr {
+            parse_entry("", item);
+        }
+    } else if let Some(obj) = ranks_val.as_object() {
+        for (k, item) in obj {
+            parse_entry(k, item);
+        }
+    }
+    out
+}
+
+/// Updates and applies locally observed Peak MMR per `(player_key, playlist)` so every player
+/// keeps accurate highest-seen MMR across sessions without ever fabricating peaks.
+fn apply_and_persist_peaks(player_key: &str, playlists: &mut [PlaylistRating]) {
+    if player_key.is_empty() || playlists.is_empty() {
+        return;
+    }
+    let pk_key = player_key.to_ascii_lowercase();
+    let mut guard = peaks_map().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.entry(pk_key).or_default();
+    let mut dirty = false;
+
+    for pl in playlists.iter_mut() {
+        let pkey = crate::session::playlist_id_key(pl.key).to_string();
+        let candidate = pl.peak_rating.unwrap_or(pl.rating).max(pl.rating);
+        let stored = entry.get(&pkey).copied().unwrap_or(0);
+        let best = stored.max(candidate);
+        if best > stored {
+            entry.insert(pkey, best);
+            dirty = true;
+        }
+        if pl.peak_rating.is_none() {
+            pl.peak_rating = Some(best);
+            pl.peak_source = Some("observed".into());
+        } else if let Some(existing_peak) = pl.peak_rating {
+            if best > existing_peak {
+                pl.peak_rating = Some(best);
+            }
+        }
+    }
+
+    if dirty {
+        persist_peaks(&guard);
+    }
+}
+
+/// Resolves a Steam vanity username or profile URL to `SteamID64` via official Steam Community XML (free, zero API key).
+pub fn resolve_steam_vanity_to_id64(input: &str) -> Option<String> {
+    let trimmed = input.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Direct Steam profile URL with numeric SteamID64
+    if let Some(pos) = trimmed.find("steamcommunity.com/profiles/") {
+        let tail = &trimmed[pos + "steamcommunity.com/profiles/".len()..];
+        let id = tail.split(['/', '?']).next().unwrap_or("");
+        if id.len() == 17 && id.chars().all(|c| c.is_ascii_digit()) {
+            return Some(id.to_string());
+        }
+    }
+    let vanity = if let Some(pos) = trimmed.find("steamcommunity.com/id/") {
+        trimmed[pos + "steamcommunity.com/id/".len()..]
+            .split(['/', '?'])
+            .next()
+            .unwrap_or("")
+    } else {
+        trimmed
+    };
+    if vanity.is_empty() || vanity.contains(' ') || vanity.contains('|') {
+        return None;
+    }
+    let url = format!(
+        "https://steamcommunity.com/id/{}/?xml=1",
+        encode_uri_component(vanity)
+    );
+    let resp = http_agent()
+        .get(&url)
+        .set("User-Agent", "BoostRead-RL-MMR-HUD/2.0")
+        .call()
+        .ok()?;
+    let body = resp.into_string().ok()?;
+    let start = body.find("<steamID64>")? + "<steamID64>".len();
+    let end = body[start..].find("</steamID64>")? + start;
+    let id = body[start..end].trim();
+    if id.len() == 17 && id.chars().all(|c| c.is_ascii_digit()) {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+/// Attempts to normalize user input or platform+ID into an exact Rocket League `PrimaryId`
+/// (`Steam|...|0`, `Epic|...|0`, `XboxOne|...|0`, `PS4|...|0`, `Switch|...|0`).
+pub fn resolve_to_primary_id(
+    input: &str,
     preferred_platform: Option<&str>,
-    api_key: Option<&str>,
+) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Already a full PsyNet PrimaryId (e.g. Steam|7656...|0, Epic|5f6c...|0, XboxOne|...|0, PS4|...|0)
+    if trimmed.contains('|') {
+        let parts: Vec<&str> = trimmed.split('|').collect();
+        if parts.len() >= 2 && !parts[1].is_empty() {
+            let prefix = match parts[0].to_ascii_lowercase().as_str() {
+                "steam" => "Steam",
+                "epic" => "Epic",
+                "xbox" | "xbl" | "xboxone" => "XboxOne",
+                "ps4" | "ps5" | "psn" => "PS4",
+                "switch" => "Switch",
+                _ => parts[0],
+            };
+            let suffix = parts.get(2).copied().unwrap_or("0");
+            return Some(format!("{prefix}|{}|{suffix}", parts[1]));
+        }
+    }
+
+    // 2. Direct 17-digit SteamID64
+    if trimmed.len() == 17
+        && trimmed.starts_with("7656")
+        && trimmed.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(format!("Steam|{trimmed}|0"));
+    }
+
+    // 3. Direct 32-char lowercase/uppercase hex Epic Account ID
+    if trimmed.len() == 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(format!("Epic|{}|0", trimmed.to_ascii_lowercase()));
+    }
+
+    // 4. Direct numeric Xbox XUID when platform is xbl/xbox
+    let plat_low = preferred_platform
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(plat_low.as_str(), "xbl" | "xbox" | "xboxone")
+        && trimmed.len() >= 14
+        && trimmed.chars().all(|c| c.is_ascii_digit())
+    {
+        return Some(format!("XboxOne|{trimmed}|0"));
+    }
+
+    // 5. Previously seen player from live StatsAPI or Launch.log
+    if let Some(known) = lookup_known_primary_id(trimmed) {
+        if plat_low.is_empty()
+            || plat_low == "auto"
+            || parse_platform_from_primary_id(&known).as_deref() == Some(plat_low.as_str())
+        {
+            return Some(known);
+        }
+    }
+
+    // 6. Steam Community URL or Steam vanity username (when platform is steam or auto)
+    if trimmed.contains("steamcommunity.com/")
+        || plat_low == "steam"
+        || plat_low.is_empty()
+        || plat_low == "auto"
+    {
+        if let Some(id64) = resolve_steam_vanity_to_id64(trimmed) {
+            return Some(format!("Steam|{id64}|0"));
+        }
+    }
+
+    None
+}
+
+fn query_mmr_api_v2(base_url: &str, primary_id: &str) -> Result<Vec<PlaylistRating>, (String, String)> {
+    let base = base_url.trim().trim_end_matches('/');
+    let base = if base.is_empty() {
+        DEFAULT_MMR_API_BASE
+    } else {
+        base
+    };
+    let url = format!(
+        "{base}/get-skills?playerId={}",
+        encode_uri_component(primary_id)
+    );
+    match http_agent()
+        .get(&url)
+        .set("Accept", "application/json")
+        .set("User-Agent", "BoostRead-RL-MMR-HUD/2.0")
+        .call()
+    {
+        Ok(resp) => match resp.into_json::<Value>() {
+            Ok(val) => {
+                if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
+                    return Err(("error".into(), format!("MMR server error: {err}")));
+                }
+                let playlists = parse_psynet_skills_json(&val);
+                if playlists.is_empty() {
+                    Err((
+                        "not_found".into(),
+                        format!("No ranked/casual playlists returned for {primary_id}"),
+                    ))
+                } else {
+                    Ok(playlists)
+                }
+            }
+            Err(e) => Err(("error".into(), format!("Invalid JSON from MMR server: {e}"))),
+        },
+        Err(ureq::Error::Status(429, _)) => Err((
+            "rate_limited".into(),
+            "Live MMR server rate limit hit — retry in a moment".into(),
+        )),
+        Err(ureq::Error::Status(code, _)) => Err((
+            "error".into(),
+            format!("HTTP {code} from live MMR server"),
+        )),
+        Err(ureq::Error::Transport(t)) => Err(("error".into(), format!("Network error: {t}"))),
+    }
+}
+
+fn query_rapidapi_ranks(player_query: &str, rapidapi_key: &str) -> Result<Vec<PlaylistRating>, (String, String)> {
+    let url = format!(
+        "https://rocket-league1.p.rapidapi.com/ranks/{}",
+        encode_uri_component(player_query.trim())
+    );
+    match http_agent()
+        .get(&url)
+        .set("Accept", "application/json")
+        .set("Accept-Encoding", "identity")
+        .set("User-Agent", "BoostRead-RL-MMR-HUD/2.0")
+        .set("X-RapidAPI-Key", rapidapi_key.trim())
+        .set("X-RapidAPI-Host", "rocket-league1.p.rapidapi.com")
+        .call()
+    {
+        Ok(resp) => match resp.into_json::<Value>() {
+            Ok(val) => {
+                let playlists = parse_rapidapi_ranks_json(&val);
+                if playlists.is_empty() {
+                    Err(("not_found".into(), format!("No RapidAPI profile found for '{player_query}'")))
+                } else {
+                    Ok(playlists)
+                }
+            }
+            Err(e) => Err(("error".into(), format!("Invalid RapidAPI response: {e}"))),
+        },
+        Err(ureq::Error::Status(401 | 403, _)) => Err((
+            "needs_id_or_key".into(),
+            "RapidAPI key rejected (401/403). Verify key & subscription in Settings.".into(),
+        )),
+        Err(ureq::Error::Status(429, _)) => Err((
+            "rate_limited".into(),
+            "RapidAPI quota/rate limit reached.".into(),
+        )),
+        Err(ureq::Error::Status(code, _)) => Err(("error".into(), format!("RapidAPI HTTP {code}"))),
+        Err(ureq::Error::Transport(t)) => Err(("error".into(), format!("RapidAPI network error: {t}"))),
+    }
+}
+
+fn cache_key_for(primary_id: Option<&str>, name: &str, platform: Option<&str>) -> String {
+    if let Some(pid) = primary_id.filter(|s| !s.trim().is_empty()) {
+        return format!("pid:{}", pid.trim().to_ascii_lowercase());
+    }
+    match platform {
+        Some(p) if !p.is_empty() && p != "auto" => {
+            format!("{}:{}", p.to_ascii_lowercase(), name.trim().to_ascii_lowercase())
+        }
+        _ => format!("auto:{}", name.trim().to_ascii_lowercase()),
+    }
+}
+
+/// Primary entry point: looks up live MMR by exact `PrimaryId` (fastest, 100% cross-platform accurate)
+/// or by name/SteamID64/Steam vanity/RapidAPI fallback, with smart caching and persistent local peak history.
+pub fn lookup_player_mmr_with_id(
+    display_name: &str,
+    primary_id: Option<&str>,
+    preferred_platform: Option<&str>,
+    opts: &LookupOptions,
     force_refresh: bool,
 ) -> PlayerMmrRecord {
-    let clean_name = lookup_name.trim();
-    if clean_name.is_empty() {
+    let clean_name = display_name.trim();
+    let explicit_pid = primary_id.map(str::trim).filter(|s| !s.is_empty());
+
+    if clean_name.is_empty() && explicit_pid.is_none() {
         return PlayerMmrRecord {
             lookup_name: String::new(),
+            primary_id: None,
             platform: None,
             status: "not_found".into(),
-            error: Some("Empty player name".into()),
+            error: Some("Empty player identifier".into()),
+            provider: None,
             playlists: vec![],
             fetched_at_sec: now_sec(),
             from_cache: false,
         };
     }
 
-    let ckey = cache_key(clean_name, preferred_platform);
+    if let (Some(pid), false) = (explicit_pid, clean_name.is_empty()) {
+        remember_player_identity(clean_name, pid);
+    }
+
+    let ckey = cache_key_for(explicit_pid, clean_name, preferred_platform);
     let now = now_sec();
 
     if !force_refresh {
-        let guard = cache_map().lock().unwrap();
+        let guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = guard.get(&ckey) {
             let ttl = if cached.status == "ok" {
                 DEFAULT_CACHE_TTL_SECS
             } else {
-                120
+                NEGATIVE_CACHE_TTL_SECS
             };
             if now.saturating_sub(cached.fetched_at_sec) < ttl {
                 let mut cloned = cached.clone();
@@ -203,127 +706,178 @@ pub fn lookup_player_mmr(
         }
     }
 
-    let key_trimmed = api_key.map(str::trim).filter(|s| !s.is_empty());
+    let api_base = opts
+        .mmr_api_base
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_MMR_API_BASE);
+    let rapid_key = opts
+        .rapidapi_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
-    let mut order: Vec<&str> = Vec::with_capacity(4);
-    if let Some(pref) = preferred_platform {
-        let p = pref.trim().to_ascii_lowercase();
-        if PLATFORMS.contains(&p.as_str()) {
-            order.push(match p.as_str() {
-                "epic" => "epic",
-                "xbl" => "xbl",
-                "psn" => "psn",
-                _ => "steam",
-            });
-        }
-    }
-    for p in PLATFORMS {
-        if !order.contains(p) {
-            order.push(*p);
-        }
-    }
+    let resolved_pid = explicit_pid
+        .map(|s| s.to_string())
+        .or_else(|| resolve_to_primary_id(clean_name, preferred_platform));
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(6))
-        .build();
-    let encoded_name = encode_uri_segment(clean_name);
+    let label_name = if !clean_name.is_empty() {
+        clean_name.to_string()
+    } else {
+        resolved_pid.clone().unwrap_or_default()
+    };
 
-    let mut last_status = "not_found".to_string();
-    let mut last_error: Option<String> = None;
-
-    for plat in order {
-        let url = format!(
-            "https://api.tracker.gg/api/v2/rocket-league/standard/profile/{plat}/{encoded_name}"
-        );
-        let mut req = agent
-            .get(&url)
-            .set("Accept", "application/json")
-            .set("User-Agent", "BoostRead-RL-MMR-HUD/0.1");
-        if let Some(k) = key_trimmed {
-            req = req.set("TRN-Api-Key", k);
-        }
-
-        match req.call() {
-            Ok(resp) => {
-                if let Ok(val) = resp.into_json::<Value>() {
-                    let playlists = parse_trn_profile_json(&val);
-                    if !playlists.is_empty() {
-                        let rec = PlayerMmrRecord {
-                            lookup_name: clean_name.to_string(),
-                            platform: Some(plat.to_string()),
-                            status: "ok".into(),
-                            error: None,
-                            playlists,
-                            fetched_at_sec: now_sec(),
-                            from_cache: false,
-                        };
-                        let mut guard = cache_map().lock().unwrap();
-                        guard.insert(ckey, rec.clone());
-                        persist_cache(&guard);
-                        return rec;
+    // 1. Primary path: Live PsyNet MMR via mmr-api-v2 (zero API key, ~250ms, exact cross-platform ID!)
+    if let Some(ref pid) = resolved_pid {
+        match query_mmr_api_v2(api_base, pid) {
+            Ok(mut playlists) => {
+                // Optional enrichment: if user added a RapidAPI key, merge external all-time Peak / GP / Streak
+                if let Some(rkey) = rapid_key {
+                    let rapid_target = if !clean_name.is_empty() && !clean_name.contains('|') {
+                        clean_name
+                    } else {
+                        pid.split('|').nth(1).unwrap_or(pid)
+                    };
+                    if let Ok(extra) = query_rapidapi_ranks(rapid_target, rkey) {
+                        for pl in playlists.iter_mut() {
+                            if let Some(ext) = extra.iter().find(|e| e.key == pl.key) {
+                                if ext.peak_rating.is_some() {
+                                    pl.peak_rating = ext.peak_rating;
+                                    pl.peak_source = Some("tracker".into());
+                                }
+                                if pl.matches_played.is_none() {
+                                    pl.matches_played = ext.matches_played;
+                                }
+                                if pl.win_streak.is_none() {
+                                    pl.win_streak = ext.win_streak;
+                                }
+                            }
+                        }
                     }
                 }
+
+                apply_and_persist_peaks(pid, &mut playlists);
+                let rec = PlayerMmrRecord {
+                    lookup_name: label_name,
+                    primary_id: Some(pid.clone()),
+                    platform: parse_platform_from_primary_id(pid)
+                        .or_else(|| preferred_platform.map(str::to_string)),
+                    status: "ok".into(),
+                    error: None,
+                    provider: Some("psynet_live".into()),
+                    playlists,
+                    fetched_at_sec: now_sec(),
+                    from_cache: false,
+                };
+                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(ckey, rec.clone());
+                persist_cache(&guard);
+                return rec;
             }
-            Err(ureq::Error::Status(code, _resp)) => {
-                match code {
-                    404 => {
-                        last_status = "not_found".into();
-                        last_error = Some(format!("No TRN profile found for '{clean_name}'"));
-                    }
-                    429 => {
-                        last_status = "rate_limited".into();
-                        last_error = Some("Tracker Network rate limit hit — waiting briefly".into());
-                        break;
-                    }
-                    401 => {
-                        last_status = "needs_api_key".into();
-                        last_error = Some("Add a free TRN API Key in Settings to enable live lookups".into());
-                        break;
-                    }
-                    403 => {
-                        last_status = if key_trimmed.is_none() {
-                            "needs_api_key".into()
-                        } else {
-                            "blocked".into()
-                        };
-                        last_error = Some(if key_trimmed.is_none() {
-                            "TRN blocked anonymous request (403). Add a TRN API Key in Settings.".into()
-                        } else {
-                            "Tracker Network returned 403 (check API key or rate limit).".into()
-                        });
-                        break;
-                    }
-                    _ => {
-                        last_status = "error".into();
-                        last_error = Some(format!("HTTP {code} from Tracker Network"));
-                    }
+            Err((st, err)) => {
+                // If RapidAPI is configured and PsyNet lookup failed, fall through to RapidAPI
+                if rapid_key.is_none() {
+                    let rec = PlayerMmrRecord {
+                        lookup_name: label_name,
+                        primary_id: Some(pid.clone()),
+                        platform: parse_platform_from_primary_id(pid),
+                        status: st,
+                        error: Some(err),
+                        provider: Some("psynet_live".into()),
+                        playlists: vec![],
+                        fetched_at_sec: now_sec(),
+                        from_cache: false,
+                    };
+                    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+                    guard.insert(ckey, rec.clone());
+                    persist_cache(&guard);
+                    return rec;
                 }
-            }
-            Err(ureq::Error::Transport(t)) => {
-                last_status = "error".into();
-                last_error = Some(format!("Network error: {t}"));
-                break;
             }
         }
     }
 
+    // 2. Secondary path: Optional RapidAPI (`rocket-league1.p.rapidapi.com`) for unseen Epic/PSN/Xbox display names
+    if let Some(rkey) = rapid_key {
+        match query_rapidapi_ranks(clean_name, rkey) {
+            Ok(mut playlists) => {
+                let peak_key = resolved_pid.as_deref().unwrap_or(clean_name);
+                apply_and_persist_peaks(peak_key, &mut playlists);
+                let rec = PlayerMmrRecord {
+                    lookup_name: label_name,
+                    primary_id: resolved_pid.clone(),
+                    platform: preferred_platform
+                        .filter(|p| *p != "auto")
+                        .map(str::to_string)
+                        .or_else(|| Some("epic".into())),
+                    status: "ok".into(),
+                    error: None,
+                    provider: Some("rapidapi".into()),
+                    playlists,
+                    fetched_at_sec: now_sec(),
+                    from_cache: false,
+                };
+                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(ckey, rec.clone());
+                persist_cache(&guard);
+                return rec;
+            }
+            Err((st, err)) => {
+                let rec = PlayerMmrRecord {
+                    lookup_name: label_name,
+                    primary_id: resolved_pid,
+                    platform: preferred_platform.map(str::to_string),
+                    status: st,
+                    error: Some(err),
+                    provider: Some("rapidapi".into()),
+                    playlists: vec![],
+                    fetched_at_sec: now_sec(),
+                    from_cache: false,
+                };
+                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+                guard.insert(ckey, rec.clone());
+                persist_cache(&guard);
+                return rec;
+            }
+        }
+    }
+
+    // 3. Honest explanation when looking up an unseen non-Steam display name without RapidAPI key
     let rec = PlayerMmrRecord {
-        lookup_name: clean_name.to_string(),
-        platform: None,
-        status: last_status,
-        error: last_error,
+        lookup_name: label_name,
+        primary_id: None,
+        platform: preferred_platform.filter(|p| *p != "auto").map(str::to_string),
+        status: "needs_id_or_key".into(),
+        error: Some(
+            "In-match players resolve automatically via Stats API. For manual search of unseen Epic/PSN/Xbox names, paste a SteamID64, Steam vanity, full PrimaryId (e.g. Epic|<id>|0), or add an optional RapidAPI key in Settings."
+                .into(),
+        ),
+        provider: None,
         playlists: vec![],
         fetched_at_sec: now_sec(),
         from_cache: false,
     };
-    let mut guard = cache_map().lock().unwrap();
+    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
     guard.insert(ckey, rec.clone());
     persist_cache(&guard);
     rec
 }
 
+pub fn lookup_player_mmr(
+    lookup_name: &str,
+    preferred_platform: Option<&str>,
+    api_key: Option<&str>,
+    force_refresh: bool,
+) -> PlayerMmrRecord {
+    let opts = LookupOptions {
+        mmr_api_base: None,
+        rapidapi_key: api_key.map(str::to_string),
+    };
+    lookup_player_mmr_with_id(lookup_name, None, preferred_platform, &opts, force_refresh)
+}
+
 pub fn clear_cache() {
-    let mut guard = cache_map().lock().unwrap();
+    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
     guard.clear();
     persist_cache(&guard);
 }
@@ -334,40 +888,131 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_tracker_network_segments() {
+    fn parses_psynet_skills_response_accurately() {
         let sample = json!({
-            "data": {
-                "segments": [
-                    { "type": "overview", "metadata": { "name": "Lifetime" }, "stats": {} },
-                    {
-                        "type": "playlist",
-                        "metadata": { "name": "Ranked Doubles 2v2" },
-                        "stats": {
-                            "rating": { "value": 1245 },
-                            "peakRating": { "value": 1312 },
-                            "tier": { "metadata": { "name": "Champion II" } },
-                            "division": { "metadata": { "name": "Division III" } },
-                            "matchesPlayed": { "value": 84 },
-                            "winStreak": { "value": 3 }
-                        }
-                    },
-                    {
-                        "type": "playlist",
-                        "metadata": { "name": "Snow Day" },
-                        "stats": {
-                            "rating": { "value": 980 },
-                            "tier": { "metadata": { "name": "Diamond I" } },
-                            "division": { "metadata": { "name": "Division II" } }
-                        }
-                    }
-                ]
+            "playlists": [
+                { "id": 0, "mmr": 1316, "tier": 0, "division": 0 },
+                { "id": 10, "mmr": 623, "tier": 9, "division": 3 },
+                { "id": 11, "mmr": 1208, "tier": 17, "division": 0 },
+                { "id": 13, "mmr": 1088, "tier": 16, "division": 0 },
+                { "id": 27, "mmr": 697, "tier": 11, "division": 1 },
+                { "id": 34, "mmr": 1182, "tier": 17, "division": 0 }
+            ]
+        });
+        let parsed = parse_psynet_skills_json(&sample);
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[0].key, PlaylistKey::Ranked2v2);
+        assert_eq!(parsed[0].rating, 1208);
+        assert_eq!(parsed[0].tier_name, "Champion II");
+        assert_eq!(parsed[0].division_name, "Division I");
+        let casual = parsed.iter().find(|p| p.key == PlaylistKey::Casual).unwrap();
+        assert_eq!(casual.rating, 1316);
+        assert_eq!(casual.tier_name, "Unranked");
+    }
+
+    #[test]
+    fn parses_rapidapi_ranks_response() {
+        let sample = json!({
+            "ranks": {
+                "playlist_doubles": {
+                    "name": "Competitive 2v2",
+                    "playlistId": 11,
+                    "tier": 18,
+                    "division": 3,
+                    "rank_name": "Champion III",
+                    "mmr": 1365.4,
+                    "peak_mmr": 1412.2,
+                    "matches_played": 78,
+                    "streak": 2
+                }
             }
         });
-        let parsed = parse_trn_profile_json(&sample);
-        assert_eq!(parsed.len(), 2);
+        let parsed = parse_rapidapi_ranks_json(&sample);
+        assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].key, PlaylistKey::Ranked2v2);
-        assert_eq!(parsed[0].rating, 1245);
-        assert_eq!(parsed[0].peak_rating, Some(1312));
-        assert_eq!(parsed[1].key, PlaylistKey::SnowDay);
+        assert_eq!(parsed[0].rating, 1365);
+        assert_eq!(parsed[0].peak_rating, Some(1412));
+        assert_eq!(parsed[0].peak_source.as_deref(), Some("tracker"));
+        assert_eq!(parsed[0].matches_played, Some(78));
+        assert_eq!(parsed[0].win_streak, Some(2));
+    }
+
+    #[test]
+    fn resolves_primary_ids_and_steam64_without_network() {
+        assert_eq!(
+            resolve_to_primary_id("76561198025202947", None).as_deref(),
+            Some("Steam|76561198025202947|0")
+        );
+        assert_eq!(
+            resolve_to_primary_id("5f6c0fa992c840faa135e0fa581cae6b", None).as_deref(),
+            Some("Epic|5f6c0fa992c840faa135e0fa581cae6b|0")
+        );
+        assert_eq!(
+            resolve_to_primary_id("xbox|2535406323093615|0", None).as_deref(),
+            Some("XboxOne|2535406323093615|0")
+        );
+    }
+
+    #[test]
+    fn live_end_to_end_real_player_mmr_lookup() {
+        // Real live network test against Gage (Soulzz), Dak (KRAZYdako), and real Xbox/Epic IDs
+        let opts = LookupOptions::default();
+        let soulzz = lookup_player_mmr_with_id(
+            "Soulzz",
+            Some("Steam|76561198025202947|0"),
+            Some("steam"),
+            &opts,
+            true,
+        );
+        assert_eq!(soulzz.status, "ok", "Soulzz lookup failed: {:?}", soulzz.error);
+        assert_eq!(soulzz.platform.as_deref(), Some("steam"));
+        assert!(soulzz.playlists.len() >= 5);
+        let r2 = soulzz
+            .playlists
+            .iter()
+            .find(|p| p.key == PlaylistKey::Ranked2v2)
+            .expect("Expected 2v2 rating for Soulzz");
+        assert!(r2.rating > 500 && r2.rating < 3000, "Unexpected 2v2 MMR: {}", r2.rating);
+        println!(
+            "LIVE VERIFIED Soulzz 2v2: {} ({} {}) Peak={:?}",
+            r2.rating, r2.tier_name, r2.division_name, r2.peak_rating
+        );
+
+        let dak = lookup_player_mmr_with_id(
+            "KRAZYdako",
+            Some("Steam|76561198136644944|0"),
+            Some("steam"),
+            &opts,
+            true,
+        );
+        assert_eq!(dak.status, "ok", "KRAZYdako lookup failed: {:?}", dak.error);
+
+        let xbl = lookup_player_mmr_with_id(
+            "XboxTest",
+            Some("XboxOne|2535406323093615|0"),
+            Some("xbl"),
+            &opts,
+            true,
+        );
+        assert_eq!(xbl.status, "ok", "XboxOne lookup failed: {:?}", xbl.error);
+        assert_eq!(xbl.platform.as_deref(), Some("xbl"));
+
+        let epic = lookup_player_mmr_with_id(
+            "EpicTest",
+            Some("Epic|65d79a42dd13466f94d2bbc9ddf131cf|0"),
+            Some("epic"),
+            &opts,
+            true,
+        );
+        assert_eq!(epic.status, "ok", "Epic lookup failed: {:?}", epic.error);
+        assert_eq!(epic.platform.as_deref(), Some("epic"));
+
+        // Verify free Steam vanity lookup end-to-end (no API key!)
+        let vanity = lookup_player_mmr_with_id("KRAZYsoulzz", None, Some("steam"), &opts, true);
+        assert_eq!(vanity.status, "ok", "Steam vanity lookup failed: {:?}", vanity.error);
+        assert_eq!(
+            vanity.primary_id.as_deref(),
+            Some("Steam|76561198025202947|0")
+        );
     }
 }

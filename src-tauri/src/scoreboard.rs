@@ -2,18 +2,23 @@ use crate::ocr::OcrTextBox;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaylistKey {
+    #[serde(rename = "ranked_1v1", alias = "ranked1v1")]
     Ranked1v1,
+    #[serde(rename = "ranked_2v2", alias = "ranked2v2")]
     Ranked2v2,
+    #[serde(rename = "ranked_3v3", alias = "ranked3v3")]
     Ranked3v3,
     Rumble,
     Dropshot,
     Hoops,
+    #[serde(rename = "snow_day", alias = "snowday")]
     SnowDay,
     Tournament,
     Casual,
+    #[default]
     Unknown,
 }
 
@@ -599,10 +604,69 @@ pub fn has_scoreboard_signature(rgba: &[u8], width: usize, height: usize) -> boo
     blue_ratio >= 0.14 && org_ratio >= 0.14
 }
 
-fn box_center(b: &[[f32; 2]; 4]) -> (f32, f32) {
+pub fn box_center(b: &[[f32; 2]; 4]) -> (f32, f32) {
     let cx = (b[0][0] + b[1][0] + b[2][0] + b[3][0]) * 0.25;
     let cy = (b[0][1] + b[1][1] + b[2][1] + b[3][1]) * 0.25;
     (cx, cy)
+}
+
+/// Samples the real top-center Rocket League score box colors (above the white digits)
+/// so custom club/team colors (e.g. ice blue vs neon magenta, green vs purple) are detected
+/// automatically even in pure visual OCR mode.
+pub fn sample_score_box_club_colors(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+) -> (Option<String>, Option<String>) {
+    if width < 320 || height < 200 || rgba.len() < width * height * 4 {
+        return (None, None);
+    }
+    let safe = crate::capture::get_modal_safe_rect(width as i32, height as i32);
+    let sx0 = safe.x.max(0) as usize;
+    let sw = safe.w.max(1) as usize;
+    let sh = safe.h.max(1) as usize;
+
+    let sample_patch = |nx: f32, ny: f32| -> Option<String> {
+        let cx = sx0 + ((sw as f32) * nx).round() as usize;
+        let cy = ((sh as f32) * ny).round() as usize;
+        let x0 = cx.saturating_sub(4);
+        let x1 = (cx + 4).min(width.saturating_sub(1));
+        let y0 = cy.saturating_sub(2);
+        let y1 = (cy + 2).min(height.saturating_sub(1));
+        let mut r_sum = 0u64;
+        let mut g_sum = 0u64;
+        let mut b_sum = 0u64;
+        let mut cnt = 0u64;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let idx = (y * width + x) * 4;
+                let r = rgba[idx];
+                let g = rgba[idx + 1];
+                let b = rgba[idx + 2];
+                // Skip pure-white digit glare pixels
+                if r > 246 && g > 246 && b > 246 {
+                    continue;
+                }
+                r_sum += r as u64;
+                g_sum += g as u64;
+                b_sum += b as u64;
+                cnt += 1;
+            }
+        }
+        if cnt == 0 {
+            return None;
+        }
+        let r = (r_sum / cnt) as u8;
+        let g = (g_sum / cnt) as u8;
+        let b = (b_sum / cnt) as u8;
+        // Require non-black visible score box tint
+        if r.max(g).max(b) < 42 {
+            return None;
+        }
+        Some(format!("#{r:02X}{g:02X}{b:02X}"))
+    };
+
+    (sample_patch(0.452, 0.014), sample_patch(0.548, 0.014))
 }
 
 pub fn split_clan_tag(raw: &str) -> (Option<String>, String) {
@@ -973,6 +1037,10 @@ mod tests {
         assert_eq!(detect_playlist_from_text("", 4), (PlaylistKey::Ranked2v2, "player_count"));
         assert_eq!(detect_playlist_from_text("", 6), (PlaylistKey::Ranked3v3, "player_count"));
         assert_eq!(detect_playlist_from_text("", 2), (PlaylistKey::Ranked1v1, "player_count"));
+        assert_eq!(serde_json::to_string(&PlaylistKey::Ranked1v1).unwrap(), "\"ranked_1v1\"");
+        assert_eq!(serde_json::to_string(&PlaylistKey::Ranked2v2).unwrap(), "\"ranked_2v2\"");
+        assert_eq!(serde_json::to_string(&PlaylistKey::Ranked3v3).unwrap(), "\"ranked_3v3\"");
+        assert_eq!(serde_json::to_string(&PlaylistKey::SnowDay).unwrap(), "\"snow_day\"");
     }
 
     #[test]
@@ -993,5 +1061,27 @@ mod tests {
         assert_eq!(parsed.players[0].clan_tag.as_deref(), Some("FLSD"));
         assert_eq!(parsed.players[0].lookup_name, "Gage");
         assert_eq!(parsed.players[2].team, TeamSide::Orange);
+    }
+
+    #[test]
+    fn samples_custom_club_colors_from_real_rl_match_screenshot() {
+        let img_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../public/art/rl-match-preview.jpg");
+        if !img_path.exists() {
+            return;
+        }
+        let img = image::open(&img_path).expect("open rl-match-preview.jpg").to_rgba8();
+        let (left, right) = sample_score_box_club_colors(
+            img.as_raw(),
+            img.width() as usize,
+            img.height() as usize,
+        );
+        let l = left.expect("expected left club color");
+        let r = right.expect("expected right club color");
+        println!("REAL RL CLUB COLORS SAMPLED: left={l} right={r}");
+        // Left is ice-blue (~#BFEAF3), right is neon magenta (~#F248EE)
+        assert!(l.starts_with('#') && l.len() == 7);
+        assert!(r.starts_with('#') && r.len() == 7);
+        assert_ne!(l, r);
     }
 }
