@@ -164,8 +164,9 @@ export function HudWings({
 
   const statsConnected = telemetry?.statsApi?.connected ?? false;
   const hudScale = Math.min(1.3, Math.max(0.5, settings.hudScale ?? 0.85));
-  // Rocket League scales its top-center score bug linearly by Interface Scale relative to viewport height (~33.8vh wide at 100%, i.e. 16.9vh per side)
-  const halfGapVh = +(17.4 * hudScale).toFixed(2);
+  // CRITICAL: Desktop HUD window is a 176px-tall top strip (100vw = full monitor width, 100vh = 176px!).
+  // Always anchor gap using vw (NOT vh): at 100% RL Interface Scale on 16:9, the score bug spans ~19.0vw (~9.5vw/side).
+  const halfGapVw = +(9.85 * hudScale).toFixed(2);
   const topOffsetPx = Math.max(3, Math.round(5 * hudScale));
 
   return (
@@ -175,7 +176,7 @@ export function HudWings({
       }`}
       style={{ opacity: settings.opacity }}
     >
-      {/* Center-flanking Rocket League Team MMR Wings (each independently anchored to 50% ± halfGapVh so differing name lengths NEVER shift alignment) */}
+      {/* Center-flanking Rocket League Team MMR Wings (each independently anchored to 50% ± halfGapVw so differing name lengths NEVER shift alignment) */}
       {hasLobby && (
         <>
           {/* LEFT WING: My Team */}
@@ -184,7 +185,7 @@ export function HudWings({
             style={{
               ...leftStyle.container,
               top: `${topOffsetPx}px`,
-              right: `calc(50% + ${halfGapVh}vh)`,
+              right: `calc(50% + ${halfGapVw}vw)`,
               transform: `scale(${hudScale})`,
               transformOrigin: 'top right',
             }}
@@ -214,7 +215,7 @@ export function HudWings({
             style={{
               ...rightStyle.container,
               top: `${topOffsetPx}px`,
-              left: `calc(50% + ${halfGapVh}vh)`,
+              left: `calc(50% + ${halfGapVw}vw)`,
               transform: `scale(${hudScale})`,
               transformOrigin: 'top left',
             }}

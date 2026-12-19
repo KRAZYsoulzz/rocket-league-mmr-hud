@@ -926,8 +926,9 @@ fn process_stats_update_state(
             cfg.active_match_guid = Some(guid_key.clone());
         }
 
-        // One-shot score-bug HUD scale auto-calibration once per match when gameplay is active
+        // One-shot score-bug HUD scale auto-calibration once gameplay clock is ticking (past loading/countdown)
         let should_calibrate_hud = state.time_seconds > 0
+            && state.time_seconds < 300
             && !state.is_replay
             && cfg.hud_scale_calibrated_guid.as_deref() != Some(guid_key.as_str());
         if should_calibrate_hud {
@@ -938,29 +939,32 @@ fn process_stats_update_state(
             std::thread::Builder::new()
                 .name("rl-hud-scale-cal".into())
                 .spawn(move || {
-                    std::thread::sleep(Duration::from_millis(1200));
-                    let mon = resolve_monitor(mon_idx);
-                    let strip_h =
-                        (((mon.height as f32) * 0.07).round().max(48.0) as i32).min(mon.height);
-                    if let Some(rgba) = capture_rect_rgba(mon.x, mon.y, mon.width, strip_h) {
-                        if let Some(scale) = detect_rl_hud_scale_strip(
-                            &rgba,
-                            mon.width as usize,
-                            mon.height as usize,
-                            strip_h as usize,
-                        ) {
-                            {
-                                let mut c = cfg_c.lock().unwrap_or_else(|e| e.into_inner());
-                                c.detected_hud_scale = Some(scale);
+                    for attempt in 0..3 {
+                        std::thread::sleep(Duration::from_millis(if attempt == 0 { 1500 } else { 2500 }));
+                        let mon = resolve_monitor(mon_idx);
+                        let strip_h =
+                            (((mon.height as f32) * 0.07).round().max(48.0) as i32).min(mon.height);
+                        if let Some(rgba) = capture_rect_rgba(mon.x, mon.y, mon.width, strip_h) {
+                            if let Some(scale) = detect_rl_hud_scale_strip(
+                                &rgba,
+                                mon.width as usize,
+                                mon.height as usize,
+                                strip_h as usize,
+                            ) {
+                                {
+                                    let mut c = cfg_c.lock().unwrap_or_else(|e| e.into_inner());
+                                    c.detected_hud_scale = Some(scale);
+                                }
+                                append_diag_log(
+                                    "info",
+                                    "hud_scale",
+                                    &format!("Auto-calibrated RL HUD scale to {}%", (scale * 100.0).round() as i32),
+                                    None,
+                                );
+                                let _ = app_c.emit("rl:hud-scale-detected", json!({ "scale": scale }));
+                                emit_system_status(&app_c, &cfg_c);
+                                break;
                             }
-                            append_diag_log(
-                                "info",
-                                "hud_scale",
-                                &format!("Auto-calibrated RL HUD scale to {}%", (scale * 100.0).round() as i32),
-                                None,
-                            );
-                            let _ = app_c.emit("rl:hud-scale-detected", json!({ "scale": scale }));
-                            emit_system_status(&app_c, &cfg_c);
                         }
                     }
                 })
