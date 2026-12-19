@@ -103,17 +103,217 @@ pub struct ParsedScoreboard {
     pub lobby_signature: String,
 }
 
-/// Detect end-of-match Victory/Defeat banners from OCR text.
+/// Crop a normalized sub-region (0.0..1.0) out of an RGBA frame at native resolution
+/// so PaddleOCR reads small player names and victory/defeat banners way more reliably.
+pub fn crop_rgba_norm(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    nx0: f32,
+    ny0: f32,
+    nx1: f32,
+    ny1: f32,
+) -> Option<(Vec<u8>, usize, usize)> {
+    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+        return None;
+    }
+    let x0 = ((width as f32 * nx0.clamp(0.0, 1.0)).floor() as usize).min(width.saturating_sub(1));
+    let y0 = ((height as f32 * ny0.clamp(0.0, 1.0)).floor() as usize).min(height.saturating_sub(1));
+    let x1 = ((width as f32 * nx1.clamp(0.0, 1.0)).ceil() as usize).clamp(x0 + 1, width);
+    let y1 = ((height as f32 * ny1.clamp(0.0, 1.0)).ceil() as usize).clamp(y0 + 1, height);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let mut out = vec![0u8; cw * ch * 4];
+    for row in 0..ch {
+        let src_start = ((y0 + row) * width + x0) * 4;
+        let dst_start = row * cw * 4;
+        out[dst_start..dst_start + cw * 4].copy_from_slice(&rgba[src_start..src_start + cw * 4]);
+    }
+    Some((out, cw, ch))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ParsedLobbyPanel {
+    pub players: Vec<ParsedPlayerRow>,
+    pub has_incoming: bool,
+    pub playlist: PlaylistKey,
+    pub lobby_signature: String,
+}
+
+fn is_lobby_noise(raw: &str) -> bool {
+    let up = raw.trim().to_ascii_uppercase();
+    if up.len() < 2 {
+        return true;
+    }
+    if up.starts_with("SERVER")
+        || up.contains("INCOMING")
+        || up.contains("RESERVED")
+        || up.contains("JOINING")
+        || up.contains("LOADING")
+        || up.contains("SEARCHING")
+        || up == "READY"
+        || up == "NOT READY"
+        || up == "UNREADY"
+        || up == "BOT"
+        || up == "AI"
+        || up.starts_with("USE") && up.contains('-')
+        || up.starts_with("USW") && up.contains('-')
+        || up.starts_with("EU") && up.contains('-')
+    {
+        return true;
+    }
+    let alnum = up.chars().filter(|c| c.is_alphanumeric()).count();
+    alnum < 2
+}
+
+/// Parses Rocket League's right-side pre-match lobby panel (shown as match starts):
+///   Server: USE1-xxxx-Arena
+///   [KRZY] Soulzz      READY
+///   [KRZY] KRAZYdako   READY
+///   [BIGE] Ghoulz_rl   READY
+///   Incoming Player    READY
+/// First half of players -> Blue (your team, left of score bug).
+/// Last half of players  -> Orange (opponent team, right of score bug).
+pub fn parse_right_lobby_panel(
+    boxes: &[OcrTextBox],
+    _crop_width: usize,
+    _crop_height: usize,
+) -> Option<ParsedLobbyPanel> {
+    if boxes.is_empty() {
+        return None;
+    }
+
+    let mut saw_lobby_marker = false;
+    let mut has_incoming = false;
+    let mut rows: Vec<(f32, f32, String)> = Vec::new();
+
+    for tb in boxes {
+        let raw = tb.text.trim();
+        let up = raw.to_ascii_uppercase();
+        if up.contains("SERVER:")
+            || up.contains("SERVER ")
+            || up == "READY"
+            || up.contains("JOINING")
+            || up.contains("INCOMING PLAYER")
+            || up.contains("RESERVED")
+        {
+            saw_lobby_marker = true;
+        }
+        if up.contains("INCOMING") || up.contains("RESERVED") || up.contains("JOINING") {
+            has_incoming = true;
+            continue;
+        }
+        if tb.mean < 0.50 || is_lobby_noise(raw) {
+            continue;
+        }
+        // Strip trailing "READY" if OCR merged name + status into one box
+        let cleaned = raw
+            .trim_end_matches(|c: char| c.is_whitespace())
+            .strip_suffix("READY")
+            .or_else(|| raw.strip_suffix("ready"))
+            .unwrap_or(raw)
+            .trim();
+        if cleaned.len() < 2 || is_lobby_noise(cleaned) {
+            continue;
+        }
+        let (_cx, cy) = box_center(&tb.bbox);
+        rows.push((cy, tb.mean, cleaned.to_string()));
+    }
+
+    if !saw_lobby_marker {
+        return None;
+    }
+
+    // Sort top-to-bottom exactly as displayed in the match-start panel
+    rows.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Deduplicate same lookup name
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut names: Vec<(f32, f32, String)> = Vec::new();
+    for (cy, conf, raw) in rows {
+        let (_tag, lookup) = split_clan_tag(&raw);
+        let key = lookup.to_ascii_lowercase();
+        if key.len() < 2 || seen.contains(&key) {
+            continue;
+        }
+        seen.insert(key);
+        names.push((cy, conf, raw));
+    }
+
+    let total_slots = names.len() + if has_incoming { 1 } else { 0 };
+    if names.is_empty() || total_slots > 8 {
+        return None;
+    }
+
+    // First half = my team (Blue / left side of score bug), last half = opponent (Orange / right side)
+    let split_idx = (total_slots + 1) / 2;
+    let players: Vec<ParsedPlayerRow> = names
+        .into_iter()
+        .enumerate()
+        .map(|(i, (cy, conf, raw))| {
+            let (clan_tag, lookup_name) = split_clan_tag(&raw);
+            let team = if i < split_idx {
+                TeamSide::Blue
+            } else {
+                TeamSide::Orange
+            };
+            ParsedPlayerRow {
+                raw_name: raw,
+                lookup_name,
+                clan_tag,
+                team,
+                y_norm: cy,
+                confidence: conf,
+            }
+        })
+        .collect();
+
+    let playlist = match total_slots {
+        1 | 2 => PlaylistKey::Ranked1v1,
+        3 | 4 => PlaylistKey::Ranked2v2,
+        5 | 6 => PlaylistKey::Ranked3v3,
+        7 | 8 => PlaylistKey::Casual,
+        _ => PlaylistKey::Unknown,
+    };
+
+    let mut sig_names: Vec<String> = players
+        .iter()
+        .map(|p| p.lookup_name.to_ascii_lowercase())
+        .collect();
+    sig_names.sort();
+    let lobby_signature = format!("lobby|{}|{}", playlist.short_label(), sig_names.join(","));
+
+    Some(ParsedLobbyPanel {
+        players,
+        has_incoming,
+        playlist,
+        lobby_signature,
+    })
+}
+
+/// Detect end-of-match Victory/Defeat banners from OCR text (high confidence, strict match).
 pub fn detect_match_result(boxes: &[OcrTextBox]) -> Option<bool> {
     for tb in boxes {
-        if tb.mean < 0.62 {
+        if tb.mean < 0.70 {
             continue;
         }
         let up = tb.text.trim().to_ascii_uppercase();
-        if up == "VICTORY" || up.contains("WINNER") || up == "YOU WIN" || up.contains("BLUE TEAM WINS") {
+        if up == "VICTORY"
+            || up == "WINNER"
+            || up == "WINNER!"
+            || up == "YOU WIN"
+            || up == "MATCH WON"
+            || up.contains("BLUE TEAM WINS")
+        {
             return Some(true);
         }
-        if up == "DEFEAT" || up == "YOU LOSE" || up.contains("ORANGE TEAM WINS") {
+        if up == "DEFEAT"
+            || up == "YOU LOSE"
+            || up == "MATCH LOST"
+            || up == "ELIMINATED"
+            || up.contains("ORANGE TEAM WINS")
+        {
             return Some(false);
         }
     }
@@ -489,6 +689,31 @@ mod tests {
                 [cx - 30.0, cy + 10.0],
             ],
         }
+    }
+
+    #[test]
+    fn parses_right_side_match_starting_lobby_panel() {
+        let boxes = vec![
+            mk_box("Server: USE1-7d0971ce-Afterburn", 220.0, 20.0, 0.94),
+            mk_box("[KRZY] Soulzz", 180.0, 60.0, 0.96),
+            mk_box("READY", 180.0, 80.0, 0.95),
+            mk_box("[KRZY] KRAZYdako", 180.0, 120.0, 0.95),
+            mk_box("READY", 180.0, 140.0, 0.95),
+            mk_box("[BIGE] Ghoulz_rl", 180.0, 180.0, 0.94),
+            mk_box("READY", 180.0, 200.0, 0.95),
+            mk_box("Incoming Player", 180.0, 240.0, 0.92),
+            mk_box("READY", 180.0, 260.0, 0.95),
+        ];
+        let lobby = parse_right_lobby_panel(&boxes, 480, 420).expect("should parse lobby");
+        assert!(lobby.has_incoming);
+        assert_eq!(lobby.playlist, PlaylistKey::Ranked2v2);
+        assert_eq!(lobby.players.len(), 3);
+        assert_eq!(lobby.players[0].team, TeamSide::Blue);
+        assert_eq!(lobby.players[0].lookup_name, "Soulzz");
+        assert_eq!(lobby.players[1].team, TeamSide::Blue);
+        assert_eq!(lobby.players[1].lookup_name, "KRAZYdako");
+        assert_eq!(lobby.players[2].team, TeamSide::Orange);
+        assert_eq!(lobby.players[2].lookup_name, "Ghoulz_rl");
     }
 
     #[test]
