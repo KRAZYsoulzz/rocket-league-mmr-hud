@@ -12,6 +12,7 @@
     "core:window:allow-hide",
     "core:event:default",
     "opener:default",
-    "global-shortcut:default"
+    "global-shortcut:default",
+    "updater:default"
   ]
 }

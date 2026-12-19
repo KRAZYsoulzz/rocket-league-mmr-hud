@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import {
   Activity,
   CheckCircle2,
+  Download,
   Flame,
   KeyRound,
   Lock,
@@ -40,6 +41,7 @@ import type {
   ScoreboardSnapshot,
   SessionState,
   SystemTelemetryStatus,
+  UpdaterStatus,
 } from '../lib/types';
 
 export type DeckTab = 'playlists' | 'record' | 'lookup' | 'settings';
@@ -68,6 +70,10 @@ interface BreakdownDeckProps {
   onClearCache: () => void;
   onForceScan: () => void;
   onOpenExternal: (url: string) => void;
+  appVersion: string;
+  updaterStatus: UpdaterStatus;
+  onCheckUpdates: () => void;
+  onInstallUpdate: () => void;
   lookupInput: string;
   setLookupInput: (v: string) => void;
   lookupPlatform: string;
@@ -101,6 +107,10 @@ export function BreakdownDeck({
   onClearCache,
   onForceScan,
   onOpenExternal,
+  appVersion,
+  updaterStatus,
+  onCheckUpdates,
+  onInstallUpdate,
   lookupInput,
   setLookupInput,
   lookupPlatform,
@@ -237,6 +247,16 @@ export function BreakdownDeck({
           </div>
 
           <div className="no-drag flex items-center gap-1.5 shrink-0">
+            {updaterStatus.state === 'downloaded' && (
+              <button
+                onClick={onInstallUpdate}
+                title={`Restart to install v${updaterStatus.version ?? 'latest'}`}
+                className="px-2.5 py-1.5 rounded-md border border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 text-[10.5px] font-semibold inline-flex items-center gap-1 transition animate-pulse"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Update v{updaterStatus.version}
+              </button>
+            )}
             <button
               onClick={onToggleClickThrough}
               title="Toggle Click-Through Lock (F8)"
@@ -909,10 +929,60 @@ export function BreakdownDeck({
                       className="px-2.5 py-1.5 rounded-lg bg-slate-900 border border-white/15 text-[11.5px] text-white placeholder:text-slate-400"
                     />
                     <span className="text-[10px] text-slate-400 leading-snug">
-                      Live MMR &amp; ranks already work free without any key. Local highest-seen
-                      MMR is tracked automatically as <strong className="text-slate-300">HI</strong>
-                      .
+                      Live MMR &amp; ranks already work free without any key.
                     </span>
+                  </div>
+
+                  {/* Auto-Updater Card */}
+                  <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
+                        <span>Auto-Update</span>
+                        <span className="font-mono-num text-[10px] px-1.5 py-px rounded bg-white/10 text-slate-300">
+                          v{appVersion}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate mt-0.5">
+                        {updaterStatus.state === 'checking' && 'Checking for updates...'}
+                        {updaterStatus.state === 'available' &&
+                          `Update v${updaterStatus.version} found...`}
+                        {updaterStatus.state === 'downloading' &&
+                          `Downloading v${updaterStatus.version} (${updaterStatus.progress ?? 0}%)`}
+                        {updaterStatus.state === 'downloaded' &&
+                          `Ready to install v${updaterStatus.version}`}
+                        {updaterStatus.state === 'up-to-date' && 'Up to date'}
+                        {updaterStatus.state === 'dev' && 'Dev build (checks run in release)'}
+                        {updaterStatus.state === 'error' &&
+                          (updaterStatus.message || 'Update check failed')}
+                        {updaterStatus.state === 'idle' &&
+                          'Checks automatically on startup & every 4h'}
+                      </div>
+                    </div>
+                    {updaterStatus.state === 'downloaded' ? (
+                      <button
+                        onClick={onInstallUpdate}
+                        className="px-2.5 py-1.5 rounded-lg border border-emerald-400/50 bg-emerald-500/20 hover:bg-emerald-500/30 text-[10.5px] font-semibold text-emerald-200 inline-flex items-center gap-1 shrink-0 transition"
+                      >
+                        <Download className="w-3 h-3" />
+                        Install &amp; Restart
+                      </button>
+                    ) : (
+                      <button
+                        onClick={onCheckUpdates}
+                        disabled={
+                          updaterStatus.state === 'checking' ||
+                          updaterStatus.state === 'downloading'
+                        }
+                        className="px-2.5 py-1.5 rounded-lg border border-white/15 bg-white/5 hover:bg-white/10 disabled:opacity-50 text-[10.5px] font-semibold text-slate-200 inline-flex items-center gap-1 shrink-0 transition"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${
+                            updaterStatus.state === 'checking' ? 'animate-spin' : ''
+                          }`}
+                        />
+                        Check
+                      </button>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-2 gap-2 pt-1">

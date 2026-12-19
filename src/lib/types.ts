@@ -140,3 +140,10 @@ export interface SessionState {
   recordedMatchGuids?: string[];
   recentMatches?: SessionMatchSummary[];
 }
+
+export interface UpdaterStatus {
+  state: 'idle' | 'dev' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'up-to-date' | 'error';
+  version?: string;
+  progress?: number;
+  message?: string;
+}

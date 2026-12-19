@@ -34,6 +34,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["nsis"],
     "icon": [
       "icons/32x32.png",
@@ -49,6 +50,14 @@
       "nsis": {
         "installMode": "currentUser"
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFFNTE5NzdGMzE1RjFCOTUKUldTVkcxOHhmNWRScmpuOS9aU1hWWUxkRGtMQzc3ZFZVaytMdFF2Ykt4NklsMTEzb2hWdkUvbXMK",
+      "endpoints": [
+        "https://github.com/KRAZYsoulzz/rocket-league-mmr-hud/releases/latest/download/latest.json"
+      ]
     }
   }
 }

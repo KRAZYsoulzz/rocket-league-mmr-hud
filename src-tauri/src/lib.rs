@@ -22,6 +22,7 @@ use storage::{append_diag_log, read_json_file, state_file, write_json_atomic};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
 use watcher::{ScoreboardSnapshot, SystemTelemetryStatus, WatcherController};
 use window_mgr::{
     apply_rounded_corners, apply_rounded_corners_for_size, set_window_click_through,
@@ -32,6 +33,7 @@ use window_mgr::{
 pub struct AppState {
     pub win_mgr: Mutex<WindowManagerState>,
     pub watcher: WatcherController,
+    pub pending_update: Mutex<Option<(tauri_plugin_updater::Update, Vec<u8>)>>,
 }
 
 fn resolve_models_dir(app: &AppHandle) -> PathBuf {
@@ -375,6 +377,164 @@ fn app_open_external(app: AppHandle, url: String) -> Value {
     }
 }
 
+#[tauri::command]
+fn app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
+async fn run_updater_check_internal(app: &AppHandle, silent_errors: bool) -> Value {
+    let current_ver = app.package_info().version.to_string();
+    if cfg!(debug_assertions) {
+        let _ = app.emit(
+            "updater:status",
+            json!({ "state": "dev", "version": current_ver }),
+        );
+        return json!({ "ok": true, "version": current_ver });
+    }
+
+    let _ = app.emit(
+        "updater:status",
+        json!({ "state": "checking", "version": current_ver }),
+    );
+    let updater = match app.updater() {
+        Ok(u) => u,
+        Err(e) => {
+            let msg = format!("Updater unavailable: {e}");
+            append_diag_log("warn", "updater", &msg, None);
+            if !silent_errors {
+                let _ = app.emit("updater:status", json!({ "state": "error", "message": msg }));
+            }
+            return json!({ "ok": false, "error": msg });
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => {
+            let next_ver = update.version.clone();
+            let _ = app.emit(
+                "updater:status",
+                json!({ "state": "available", "version": next_ver }),
+            );
+            let mut downloaded: u64 = 0;
+            let mut last_pct: i32 = -1;
+            let app_prog = app.clone();
+            let ver_prog = next_ver.clone();
+            let res = update
+                .download(
+                    move |chunk_len, content_len| {
+                        downloaded += chunk_len as u64;
+                        if let Some(total) = content_len {
+                            if total > 0 {
+                                let pct =
+                                    ((downloaded as f64 / total as f64) * 100.0).round() as i32;
+                                let clamped = pct.clamp(0, 100);
+                                if clamped != last_pct
+                                    && (clamped == 100 || clamped - last_pct >= 5)
+                                {
+                                    last_pct = clamped;
+                                    let _ = app_prog.emit(
+                                        "updater:status",
+                                        json!({
+                                            "state": "downloading",
+                                            "version": ver_prog,
+                                            "progress": clamped
+                                        }),
+                                    );
+                                }
+                            }
+                        }
+                    },
+                    || {},
+                )
+                .await;
+
+            match res {
+                Ok(bytes) => {
+                    *app.state::<AppState>()
+                        .pending_update
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some((update, bytes));
+                    let _ = app.emit(
+                        "updater:status",
+                        json!({ "state": "downloaded", "version": next_ver }),
+                    );
+                    append_diag_log(
+                        "info",
+                        "updater",
+                        &format!("Downloaded update v{next_ver}"),
+                        None,
+                    );
+                    json!({ "ok": true, "version": next_ver })
+                }
+                Err(e) => {
+                    let msg = format!("Download failed: {e}");
+                    append_diag_log("error", "updater", &msg, None);
+                    if !silent_errors {
+                        let _ = app.emit(
+                            "updater:status",
+                            json!({ "state": "error", "message": msg }),
+                        );
+                    }
+                    json!({ "ok": false, "error": msg })
+                }
+            }
+        }
+        Ok(None) => {
+            let _ = app.emit(
+                "updater:status",
+                json!({ "state": "up-to-date", "version": current_ver }),
+            );
+            json!({ "ok": true, "version": current_ver })
+        }
+        Err(e) => {
+            let msg = format!("Update check failed: {e}");
+            append_diag_log("warn", "updater", &msg, None);
+            if !silent_errors {
+                let _ = app.emit(
+                    "updater:status",
+                    json!({ "state": "error", "message": msg }),
+                );
+            }
+            json!({ "ok": false, "error": msg })
+        }
+    }
+}
+
+#[tauri::command]
+async fn updater_check(app: AppHandle) -> Value {
+    run_updater_check_internal(&app, false).await
+}
+
+#[tauri::command]
+async fn updater_install(app: AppHandle, app_state: State<'_, AppState>) -> Result<(), String> {
+    let pending = app_state
+        .pending_update
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some((update, bytes)) = pending else {
+        return Err("No downloaded update is ready to install".into());
+    };
+    let was_watching = app_state.watcher.is_running();
+    let last_monitor = app_state.watcher.current_monitor_index();
+    storage::flush_pending_bounds();
+    app_state.watcher.stop();
+    input_hooks::stop_input_hooks();
+    if let Err(e) = update.install(bytes) {
+        input_hooks::start_input_hooks(app.clone());
+        if was_watching {
+            app_state.watcher.start(app.clone(), last_monitor);
+        }
+        let msg = format!("Install failed: {e}");
+        let _ = app.emit(
+            "updater:status",
+            json!({ "state": "error", "message": msg }),
+        );
+        return Err(msg);
+    }
+    app.restart();
+}
+
 static LAST_F8_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_F9_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LAST_F10_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -452,6 +612,7 @@ pub(crate) fn trigger_hotkey(app: &AppHandle, key: &str) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
@@ -483,6 +644,7 @@ pub fn run() {
                 ..Default::default()
             }),
             watcher: WatcherController::default(),
+            pending_update: Mutex::new(None),
         })
         .setup(|app| {
             let handle = app.handle().clone();
@@ -582,6 +744,24 @@ pub fn run() {
                 })
                 .ok();
 
+            // Background auto-update check (startup + every 4 hours in release builds)
+            if !cfg!(debug_assertions) {
+                let upd_handle = handle.clone();
+                std::thread::Builder::new()
+                    .name("rl-updater-loop".into())
+                    .spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(4));
+                        loop {
+                            tauri::async_runtime::block_on(run_updater_check_internal(
+                                &upd_handle,
+                                true,
+                            ));
+                            std::thread::sleep(std::time::Duration::from_secs(4 * 60 * 60));
+                        }
+                    })
+                    .ok();
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -608,6 +788,9 @@ pub fn run() {
             rl_adjust_record,
             rl_reset_session,
             app_open_external,
+            app_version,
+            updater_check,
+            updater_install,
         ])
         .run(tauri::generate_context!())
         .expect("error while running BoostRead RL MMR HUD");

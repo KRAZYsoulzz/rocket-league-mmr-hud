@@ -1,0 +1,88 @@
+name: Build & Release Windows App
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    if: "!startsWith(github.event.head_commit.message, 'chore(release):')"
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+      - run: npm test
+      - run: npx tsc --noEmit
+      - name: Run Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --locked -- --skip live_end_to_end_real_player_mmr_lookup
+
+      - name: Auto-bump patch version and tag on main push
+        id: tag_step
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            echo "tag=${{ github.ref_name }}" >> $env:GITHUB_OUTPUT
+          } else {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            $newVer = (npm version patch --no-git-tag-version).TrimStart('v')
+            $tag = "v$newVer"
+
+            $tauriConfPath = 'src-tauri/tauri.conf.json'
+            $tauriConf = Get-Content $tauriConfPath -Raw
+            $tauriConf = [regex]::Replace($tauriConf, '("version"\s*:\s*")[^"]+(")', "`${1}$newVer`${2}", 1)
+            [System.IO.File]::WriteAllText((Resolve-Path $tauriConfPath).Path, $tauriConf, (New-Object System.Text.UTF8Encoding $false))
+
+            $cargoPath = 'src-tauri/Cargo.toml'
+            $cargo = Get-Content $cargoPath -Raw
+            $cargo = [regex]::Replace($cargo, '(?m)^(version\s*=\s*")[^"]+(")', "`${1}$newVer`${2}", 1)
+            [System.IO.File]::WriteAllText((Resolve-Path $cargoPath).Path, $cargo, (New-Object System.Text.UTF8Encoding $false))
+
+            Push-Location src-tauri
+            cargo update --offline -p rocket-league-mmr-hud
+            Pop-Location
+
+            git add package.json package-lock.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+            git commit -m "chore(release): $tag [skip ci]"
+            git tag $tag
+            git push origin HEAD:main
+            git push origin $tag
+            echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Build, sign, and publish Tauri v2 release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ steps.tag_step.outputs.tag }}
+          tauriScript: npm run tauri
+          releaseName: BoostRead RL MMR HUD ${{ steps.tag_step.outputs.tag }}
+          releaseBody: Automated native Rust release ${{ steps.tag_step.outputs.tag }}
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true

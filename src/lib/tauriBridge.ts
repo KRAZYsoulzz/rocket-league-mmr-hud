@@ -66,4 +66,8 @@ export const bridge = {
     invokeSafe<SessionState>('rl_adjust_record', { playlist, deltaWins, deltaLosses }),
   resetSession: () => invokeSafe<SessionState>('rl_reset_session'),
   openExternal: (url: string) => invokeSafe<{ ok: boolean }>('app_open_external', { url }),
+  getAppVersion: () => invokeSafe<string>('app_version'),
+  checkForUpdates: () =>
+    invokeSafe<{ ok: boolean; version?: string; error?: string }>('updater_check'),
+  installUpdate: () => invokeSafe<void>('updater_install'),
 };

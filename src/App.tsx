@@ -12,6 +12,7 @@ import type {
   ScoreboardSnapshot,
   SessionState,
   SystemTelemetryStatus,
+  UpdaterStatus,
 } from './lib/types';
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -49,6 +50,8 @@ export default function App() {
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [ocrStatus, setOcrStatus] = useState<OcrStatus | null>(null);
   const [telemetry, setTelemetry] = useState<SystemTelemetryStatus | null>(null);
+  const [appVersion, setAppVersion] = useState<string>('0.1.0');
+  const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatus>({ state: 'idle' });
 
   // Zero fake data in live desktop overlay; browser preview fixture only outside Tauri
   const [snapshot, setSnapshot] = useState<ScoreboardSnapshot>(
@@ -80,13 +83,14 @@ export default function App() {
 
     (async () => {
       if (!inDesktop) return;
-      const [saved, sess, mons, ocr, sys, curSnap] = await Promise.all([
+      const [saved, sess, mons, ocr, sys, curSnap, ver] = await Promise.all([
         bridge.loadState(),
         bridge.getSession(),
         bridge.listMonitors(),
         bridge.ocrStatus(),
         bridge.getSystemStatus(),
         bridge.getSnapshot(),
+        bridge.getAppVersion(),
       ]);
 
       if (saved) setSettings((prev) => ({ ...prev, ...saved }));
@@ -94,6 +98,7 @@ export default function App() {
       if (mons) setMonitors(mons);
       if (ocr) setOcrStatus(ocr);
       if (sys) setTelemetry(sys);
+      if (ver) setAppVersion(ver);
       if (curSnap) {
         setSnapshot(curSnap);
         if (curSnap.players[0]) setSelectedPlayer(curSnap.players[0].lookupName);
@@ -116,6 +121,7 @@ export default function App() {
         listenSafe<{ note: string }>('rl:scan-note', (p) =>
           setSnapshot((prev) => ({ ...prev, statusNote: p.note })),
         ),
+        listenSafe<UpdaterStatus>('updater:status', (u) => setUpdaterStatus(u)),
         listenSafe<boolean>('hud:click-through-changed', (locked) => setClickThrough(locked)),
         listenSafe<'hud' | 'deck'>('hud:mode-changed', (nextMode) => {
           setMode(nextMode);
@@ -287,6 +293,10 @@ export default function App() {
       onClearCache={() => void bridge.clearCache()}
       onForceScan={() => void bridge.triggerScan(settings.monitorIndex)}
       onOpenExternal={(url) => void bridge.openExternal(url)}
+      appVersion={appVersion}
+      updaterStatus={updaterStatus}
+      onCheckUpdates={() => void bridge.checkForUpdates()}
+      onInstallUpdate={() => void bridge.installUpdate()}
       lookupInput={lookupInput}
       setLookupInput={setLookupInput}
       lookupPlatform={lookupPlatform}
