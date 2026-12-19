@@ -6,6 +6,7 @@ use crate::scoreboard::{
     ParsedScoreboard, PlaylistKey,
 };
 use crate::session::{load_session, record_match_result, SessionState};
+use crate::storage::append_diag_log;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
@@ -349,6 +350,18 @@ fn emit_and_merge_scoreboard(
             }
         })
         .collect();
+
+    let names_summary: Vec<String> = parsed
+        .players
+        .iter()
+        .map(|p| format!("{:?}:{}", p.team, p.lookup_name))
+        .collect();
+    append_diag_log(
+        "info",
+        "scan",
+        &format!("Parsed {} ({})", parsed.playlist_label, parsed.playlist_source),
+        Some(&json!({ "players": names_summary, "sig": parsed.lobby_signature })),
+    );
 
     let mut snapshot = ScoreboardSnapshot {
         playlist: serde_json::to_value(parsed.playlist)

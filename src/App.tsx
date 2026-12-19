@@ -52,6 +52,17 @@ const DEFAULT_SETTINGS: AppSettings = {
 
 type DeckTab = 'playlists' | 'record' | 'lookup' | 'settings';
 
+const EMPTY_SNAPSHOT: ScoreboardSnapshot = {
+  playlist: 'unknown',
+  playlistLabel: 'Waiting for Match',
+  playlistSource: 'none',
+  headerText: '',
+  lobbySignature: '',
+  scannedAtMs: 0,
+  players: [],
+  statusNote: 'Waiting for match-start panel or Tab scoreboard...',
+};
+
 export default function App() {
   const inDesktop = isTauri();
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
@@ -61,12 +72,14 @@ export default function App() {
   const [scanning, setScanning] = useState(false);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [ocrStatus, setOcrStatus] = useState<OcrStatus | null>(null);
-  const [snapshot, setSnapshot] = useState<ScoreboardSnapshot>(DEMO_SNAPSHOT);
+  const [snapshot, setSnapshot] = useState<ScoreboardSnapshot>(
+    inDesktop ? EMPTY_SNAPSHOT : DEMO_SNAPSHOT,
+  );
   const [session, setSession] = useState<SessionState>(
     inDesktop ? { startedAtSec: Math.floor(Date.now() / 1000), lastResultAtSec: 0, records: {} } : DEMO_SESSION,
   );
   const [selectedPlayer, setSelectedPlayer] = useState<string>(
-    DEMO_SNAPSHOT.players[0].lookupName,
+    inDesktop ? '' : DEMO_SNAPSHOT.players[0].lookupName,
   );
   const [statusNote, setStatusNote] = useState('Auto-scan ON · F10 Breakdown');
 
@@ -305,7 +318,13 @@ export default function App() {
               {scanning && <span className="w-1.5 h-1.5 rounded-full bg-sky-300 animate-ping" />}
             </div>
             <div className="flex flex-col gap-0.5">
-              {bluePlayers.map((p) => renderWingRow(p, 'left'))}
+              {bluePlayers.length > 0 ? (
+                bluePlayers.map((p) => renderWingRow(p, 'left'))
+              ) : (
+                <div className="text-[10px] text-slate-400 text-right whitespace-nowrap">
+                  Waiting...
+                </div>
+              )}
             </div>
           </div>
 
@@ -317,7 +336,13 @@ export default function App() {
               </span>
             </div>
             <div className="flex flex-col gap-0.5">
-              {orangePlayers.map((p) => renderWingRow(p, 'right'))}
+              {orangePlayers.length > 0 ? (
+                orangePlayers.map((p) => renderWingRow(p, 'right'))
+              ) : (
+                <div className="text-[10px] text-slate-400 text-left whitespace-nowrap">
+                  Waiting...
+                </div>
+              )}
             </div>
           </div>
         </div>
