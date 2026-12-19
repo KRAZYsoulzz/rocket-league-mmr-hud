@@ -124,6 +124,7 @@ struct WatcherConfig {
     rl_running: bool,
     rl_monitor_label: String,
     detected_hud_scale: Option<f32>,
+    hud_scale_auto_done: bool,
     hud_scale_calibrated_guid: Option<String>,
 }
 
@@ -167,6 +168,7 @@ impl Default for WatcherConfig {
             rl_running: false,
             rl_monitor_label: String::new(),
             detected_hud_scale: None,
+            hud_scale_auto_done: false,
             hud_scale_calibrated_guid: None,
         }
     }
@@ -268,6 +270,11 @@ impl WatcherController {
         }
     }
 
+    pub fn mark_hud_scale_calibrated(&self) {
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.hud_scale_auto_done = true;
+    }
+
     pub fn set_auto_scan(&self, enabled: bool) {
         let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.auto_scan = enabled;
@@ -310,7 +317,12 @@ impl WatcherController {
             .clone()
     }
 
-    pub fn detect_hud_scale_now(&self, app: &AppHandle, monitor_index: i32) -> Option<f32> {
+    pub fn detect_hud_scale_now(
+        &self,
+        app: &AppHandle,
+        monitor_index: i32,
+        forced: bool,
+    ) -> Option<f32> {
         let mon = resolve_monitor(monitor_index);
         let strip_h = (((mon.height as f32) * 0.07).round().max(48.0) as i32).min(mon.height);
         let rgba = capture_rect_rgba(mon.x, mon.y, mon.width, strip_h)?;
@@ -323,8 +335,12 @@ impl WatcherController {
         {
             let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
             cfg.detected_hud_scale = Some(scale);
+            cfg.hud_scale_auto_done = true;
         }
-        let _ = app.emit("rl:hud-scale-detected", json!({ "scale": scale }));
+        let _ = app.emit(
+            "rl:hud-scale-detected",
+            json!({ "scale": scale, "forced": forced }),
+        );
         emit_system_status(app, &self.config);
         Some(scale)
     }
@@ -1010,9 +1026,11 @@ fn process_stats_update_state(
             cfg.active_match_guid = Some(guid_key.clone());
         }
 
-        // Live score-bug HUD scale auto-calibration once gameplay is active (retried up to 4 times
-        // spaced 2s apart so loading screens never fool it; clock-box detector is immune to sky/wings)
-        let should_calibrate_hud = state.time_seconds > 0
+        // Auto-calibrate HUD scale ONCE when first installed/uncalibrated so a weird arena or
+        // loading screen can NEVER overwrite a good calibration on game #5. Users can press F9
+        // anytime (or click Auto-Detect in Settings) to realign on demand.
+        let should_calibrate_hud = !cfg.hud_scale_auto_done
+            && state.time_seconds > 0
             && !state.is_replay
             && cfg.hud_scale_calibrated_guid.as_deref() != Some(guid_key.as_str());
         if should_calibrate_hud {
@@ -1043,6 +1061,7 @@ fn process_stats_update_state(
                                         {
                                             let mut c = cfg_c.lock().unwrap_or_else(|e| e.into_inner());
                                             c.detected_hud_scale = Some(locked);
+                                            c.hud_scale_auto_done = true;
                                         }
                                         append_diag_log(
                                             "info",

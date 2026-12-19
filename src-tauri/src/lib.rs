@@ -276,7 +276,7 @@ fn rl_detect_hud_scale(
     app_state: State<'_, AppState>,
     monitor_index: i32,
 ) -> Value {
-    let scale = app_state.watcher.detect_hud_scale_now(&app, monitor_index);
+    let scale = app_state.watcher.detect_hud_scale_now(&app, monitor_index, true);
     json!({ "ok": scale.is_some(), "scale": scale })
 }
 
@@ -600,11 +600,33 @@ pub(crate) fn trigger_hotkey(app: &AppHandle, key: &str) {
             let _ = app.emit("hud:click-through-changed", next);
         }
         "F9" => {
-            let st_handle = app.state::<AppState>();
-            let mon = st_handle.watcher.current_monitor_index();
-            st_handle.watcher.reset_lobby_memory();
-            st_handle.watcher.trigger_manual_scan(mon);
-            let _ = app.emit("hud:trigger-scan", ());
+            let app_c = app.clone();
+            std::thread::Builder::new()
+                .name("rl-f9-realign".into())
+                .spawn(move || {
+                    let st_handle = app_c.state::<AppState>();
+                    let mon = st_handle.watcher.current_monitor_index();
+                    reposition_hud_if_in_hud_mode(&app_c, mon);
+                    if let Some(scale) = st_handle.watcher.detect_hud_scale_now(&app_c, mon, true) {
+                        append_diag_log(
+                            "info",
+                            "hud_scale",
+                            &format!("F9 realigned RL HUD scale to {}%", (scale * 100.0).round() as i32),
+                            None,
+                        );
+                    } else {
+                        let _ = app_c.emit(
+                            "rl:scan-note",
+                            json!({ "note": "F9 realign: no match score bug visible right now." }),
+                        );
+                    }
+                    if !st_handle.watcher.system_status().stats_api.connected {
+                        st_handle.watcher.reset_lobby_memory();
+                        st_handle.watcher.trigger_manual_scan(mon);
+                    }
+                    let _ = app_c.emit("hud:trigger-scan", ());
+                })
+                .ok();
         }
         "F10" => {
             let st_handle = app.state::<AppState>();
@@ -694,6 +716,11 @@ pub fn run() {
                 }
                 if let Some(idx) = saved.get("monitorIndex").and_then(|v| v.as_i64()) {
                     initial_monitor = idx as i32;
+                }
+                // If user already has a saved HUD scale from a previous session, keep it rock-solid
+                // instead of auto-overwriting it mid-session (user can press F9 anytime to realign)
+                if saved.get("hudScale").and_then(|v| v.as_f64()).is_some() {
+                    st_handle.watcher.mark_hud_scale_calibrated();
                 }
             }
 

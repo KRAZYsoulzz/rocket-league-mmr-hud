@@ -131,10 +131,10 @@ export default function App() {
           setBoostByPid(b.players ?? {}),
         ),
         listenSafe<SystemTelemetryStatus>('rl:system-status', (t) => setTelemetry(t)),
-        listenSafe<{ scale: number }>('rl:hud-scale-detected', (p) => {
+        listenSafe<{ scale: number; forced?: boolean }>('rl:hud-scale-detected', (p) => {
           if (typeof p.scale !== 'number' || p.scale < 0.5 || p.scale > 1.3) return;
           setSettings((prev) => {
-            if (prev.hudScaleMode !== 'auto') return prev;
+            if (!p.forced && prev.hudScaleMode !== 'auto') return prev;
             const next = { ...prev, hudScale: p.scale };
             void bridge.saveState(next);
             return next;

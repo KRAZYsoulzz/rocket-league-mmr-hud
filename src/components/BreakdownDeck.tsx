@@ -1449,7 +1449,7 @@ export function BreakdownDeck({
         <footer className="shrink-0 px-4 py-2 border-t border-white/10 bg-[#05080f] flex items-center justify-between text-[10.5px] text-slate-400">
           <span className="truncate">{snapshot.statusNote}</span>
           <span className="font-mono-num shrink-0 ml-3">
-            F10 Toggle · F8 Lock · F9 Scan · Esc Close
+            F10 Toggle · F8 Lock · F9 Realign · Esc Close
           </span>
         </footer>
       </div>
