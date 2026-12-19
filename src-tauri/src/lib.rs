@@ -22,7 +22,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutSt
 use tauri_plugin_opener::OpenerExt;
 use watcher::WatcherController;
 use window_mgr::{
-    apply_rounded_corners_for_size, find_monitor_for_point, init_main_window, resize_hud, set_mode,
+    apply_rounded_corners_for_size, find_monitor_for_point, resize_hud, set_mode,
     set_window_click_through, set_window_opacity, set_window_topmost, HudMode, WindowManagerState,
 };
 
@@ -83,7 +83,9 @@ fn apply_overlay_geometry(app: &AppHandle, mode: &str, monitor_index: i32) {
         let y = mon.y as f64 / scale + ((mon.height as f64 / scale) - h) * 0.5;
         let _ = win.set_size(tauri::LogicalSize::new(w, h));
         let _ = win.set_position(tauri::LogicalPosition::new(x, y));
-        set_window_click_through(&win, false);
+        let _ = win.set_ignore_cursor_events(false);
+        let _ = win.show();
+        let _ = win.set_focus();
     } else {
         let w = mon.width as f64 / scale;
         let h = 148.0_f64;
@@ -91,7 +93,10 @@ fn apply_overlay_geometry(app: &AppHandle, mode: &str, monitor_index: i32) {
         let y = mon.y as f64 / scale;
         let _ = win.set_size(tauri::LogicalSize::new(w, h));
         let _ = win.set_position(tauri::LogicalPosition::new(x, y));
-        set_window_click_through(&win, true);
+        window_mgr::apply_rounded_corners(&win, true, 0);
+        set_window_topmost(&win, true);
+        let _ = win.show();
+        let _ = win.set_ignore_cursor_events(true);
     }
 }
 
@@ -376,7 +381,7 @@ pub fn run() {
             }
 
             if let Some(main_win) = app.get_webview_window("main") {
-                init_main_window(&main_win);
+                set_window_topmost(&main_win, true);
                 apply_overlay_geometry(&handle, "hud", initial_monitor);
                 let win_for_ev = main_win.clone();
                 let app_for_ev = handle.clone();
@@ -421,7 +426,9 @@ pub fn run() {
                         }
                     }
                     tauri::WindowEvent::Resized(size) => {
-                        if size.width > 0 && size.height > 0 {
+                        let st_handle = app_for_ev.state::<AppState>();
+                        let mode = st_handle.win_mgr.lock().unwrap().mode;
+                        if matches!(mode, HudMode::Deck) && size.width > 0 && size.height > 0 {
                             apply_rounded_corners_for_size(
                                 &win_for_ev,
                                 size.width as i32,

@@ -139,18 +139,9 @@ pub fn set_window_opacity(win: &WebviewWindow, opacity: f64) -> f64 {
 
 #[cfg(windows)]
 pub fn set_window_click_through(win: &WebviewWindow, enabled: bool) {
+    // Tauri v2 / Wry handles click-through cleanly on transparent WebView2 windows
+    // without clobbering DirectComposition alpha via WS_EX_LAYERED.
     let _ = win.set_ignore_cursor_events(enabled);
-    if let Some(hwnd) = get_hwnd(win) {
-        unsafe {
-            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            let next = if enabled {
-                ex | (WS_EX_TRANSPARENT.0 as i32) | (WS_EX_LAYERED.0 as i32)
-            } else {
-                ex & !(WS_EX_TRANSPARENT.0 as i32)
-            };
-            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, next);
-        }
-    }
 }
 
 #[cfg(windows)]
