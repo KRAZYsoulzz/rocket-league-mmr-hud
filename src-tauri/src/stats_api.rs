@@ -77,6 +77,7 @@ pub struct LiveMatchState {
     pub is_replay: bool,
     pub is_overtime: bool,
     pub has_winner: bool,
+    pub winner_name: Option<String>,
     pub time_seconds: i32,
     pub teams: [StatsTeamInfo; 2],
     pub players: Vec<StatsPlayerInfo>,
@@ -89,7 +90,10 @@ pub enum StatsEvent {
     Disconnected,
     MatchCreated,
     UpdateState(LiveMatchState),
-    MatchEnded { winner_team_num: Option<u8> },
+    MatchEnded {
+        winner_team_num: Option<u8>,
+        winner_name: Option<String>,
+    },
     MatchDestroyed,
 }
 
@@ -239,8 +243,16 @@ pub fn parse_raw_stats_event(root: &Value) -> Option<StatsEvent> {
                 .or_else(|| data.get("winner_team_num"))
                 .and_then(|v| v.as_u64())
                 .map(|n| n as u8);
+            let winner_name = data
+                .get("Winner")
+                .or_else(|| data.get("winner"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
             Some(StatsEvent::MatchEnded {
                 winner_team_num: winner,
+                winner_name,
             })
         }
         "UpdateState" => parse_update_state(&data).map(StatsEvent::UpdateState),
@@ -313,6 +325,12 @@ fn parse_update_state(data: &Value) -> Option<LiveMatchState> {
         .get("bHasWinner")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let winner_name = game
+        .get("Winner")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
     let time_seconds = game
         .get("TimeSeconds")
         .and_then(|v| v.as_i64())
@@ -408,6 +426,7 @@ fn parse_update_state(data: &Value) -> Option<LiveMatchState> {
         is_replay,
         is_overtime,
         has_winner,
+        winner_name,
         time_seconds,
         teams: [t0, t1],
         players,
@@ -519,6 +538,7 @@ mod tests {
         match parse_raw_stats_event(&f2[0]) {
             Some(StatsEvent::MatchEnded {
                 winner_team_num: Some(1),
+                ..
             }) => {}
             other => panic!("Expected MatchEnded(1), got {other:?}"),
         }
@@ -562,7 +582,8 @@ mod tests {
                 "Arena": "eurostadium_snownight_p",
                 "bOvertime": false,
                 "bReplay": false,
-                "bHasWinner": false,
+                "bHasWinner": true,
+                "Winner": "KRAZY",
                 "TimeSeconds": 284,
                 "Teams": [
                     { "Name": "KRAZY", "TeamNum": 0, "Score": 2, "ColorPrimary": "22C55E", "ColorSecondary": "15803D" },
@@ -592,6 +613,8 @@ mod tests {
             assert_eq!(st.players[1].boost, None);
             assert_eq!(st.teams[0].color_primary.as_deref(), Some("#22C55E"));
             assert_eq!(st.teams[1].color_primary.as_deref(), Some("#EF44AA"));
+            assert!(st.has_winner);
+            assert_eq!(st.winner_name.as_deref(), Some("KRAZY"));
         }
     }
 

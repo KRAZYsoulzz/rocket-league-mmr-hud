@@ -4,7 +4,10 @@ import {
   formatMmrDelta,
   getRatingForPlaylist,
   playlistShort,
+  sessionOverallStreak,
   tierColorClass,
+  totalSessionMmrDelta,
+  totalSessionTotals,
   winRatePercent,
 } from '../lib/playlists';
 import type {
@@ -50,8 +53,34 @@ export function HudWings({
   const leftStyle = buildWingSurfaceStyle(snapshot.leftTeam?.primaryColor, 'left');
   const rightStyle = buildWingSurfaceStyle(snapshot.rightTeam?.primaryColor, 'right');
 
-  const activeRecord = session.records[activePlaylist] ?? { wins: 0, losses: 0, streak: 0 };
-  const activeWinPct = winRatePercent(activeRecord.wins, activeRecord.losses);
+  const lastPlayedPlaylist: PlaylistKey | null = (() => {
+    const recent = session.recentMatches?.[0]?.playlist;
+    if (recent && recent !== 'unknown') return recent;
+    for (const [k, rec] of Object.entries(session.records)) {
+      if (k !== 'unknown' && (rec.wins > 0 || rec.losses > 0)) return k as PlaylistKey;
+    }
+    return null;
+  })();
+
+  const displayPlaylist: PlaylistKey | null =
+    (hasLobby || settings.playlistOverride !== 'auto') && activePlaylist !== 'unknown'
+      ? activePlaylist
+      : lastPlayedPlaylist;
+
+  const overallTotals = totalSessionTotals(session);
+  const displayRecord = displayPlaylist
+    ? (session.records[displayPlaylist] ?? { wins: 0, losses: 0, streak: 0, mmrDelta: 0 })
+    : {
+        wins: overallTotals.wins,
+        losses: overallTotals.losses,
+        streak: sessionOverallStreak(session),
+        mmrDelta: totalSessionMmrDelta(session),
+      };
+  const displayRecordLabel = displayPlaylist
+    ? `${playlistShort(displayPlaylist)} SESSION`
+    : 'SESSION TOTAL';
+  const showModeRecord = displayPlaylist != null;
+  const activeWinPct = winRatePercent(displayRecord.wins, displayRecord.losses);
 
   const renderRow = (p: PlayerLiveEntry, align: 'left' | 'right', accentTextColor: string) => {
     const ratingObj = getRatingForPlaylist(p.mmr?.playlists, activePlaylist);
@@ -283,45 +312,45 @@ export function HudWings({
               title={statsConnected ? 'Rocket League Stats API Connected' : 'Visual Fallback Standby'}
             />
             <span className="font-display text-[9.5px] font-bold uppercase tracking-[0.14em] text-slate-200">
-              {playlistShort(activePlaylist)} SESSION
+              {displayRecordLabel}
             </span>
-            {activeRecord.streak > 0 && (
+            {displayRecord.streak > 0 && (
               <span
                 className="inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[9.5px] font-mono-num font-bold bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 leading-none"
-                title={`Current win streak: ${activeRecord.streak}`}
+                title={`Current win streak: ${displayRecord.streak}`}
               >
                 <Flame className="w-2.5 h-2.5 text-amber-300" />
-                W{activeRecord.streak}
+                W{displayRecord.streak}
               </span>
             )}
-            {activeRecord.streak < 0 && (
+            {displayRecord.streak < 0 && (
               <span
                 className="inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[9.5px] font-mono-num font-bold bg-rose-500/20 border border-rose-400/40 text-rose-200 leading-none"
-                title={`Current loss streak: ${Math.abs(activeRecord.streak)}`}
+                title={`Current loss streak: ${Math.abs(displayRecord.streak)}`}
               >
-                L{Math.abs(activeRecord.streak)}
+                L{Math.abs(displayRecord.streak)}
               </span>
             )}
           </div>
           <div className="flex items-baseline justify-end gap-2 mt-0.5">
             <span className="font-mono-num text-[15px] font-bold leading-none">
-              <span className="text-emerald-300">{activeRecord.wins}W</span>
+              <span className="text-emerald-300">{displayRecord.wins}W</span>
               <span className="text-slate-500 mx-1">-</span>
-              <span className="text-rose-300">{activeRecord.losses}L</span>
+              <span className="text-rose-300">{displayRecord.losses}L</span>
             </span>
             {activeWinPct != null && (
               <span className="font-mono-num text-[10.5px] text-slate-300 font-semibold">
                 {activeWinPct}%
               </span>
             )}
-            {(activeRecord.mmrDelta ?? 0) !== 0 && (
+            {(displayRecord.mmrDelta ?? 0) !== 0 && (
               <span
                 className={`font-mono-num text-[10.5px] font-bold leading-none ${
-                  (activeRecord.mmrDelta ?? 0) > 0 ? 'text-emerald-300' : 'text-rose-300'
+                  (displayRecord.mmrDelta ?? 0) > 0 ? 'text-emerald-300' : 'text-rose-300'
                 }`}
-                title="Session MMR change for active mode"
+                title={showModeRecord ? 'Session MMR change for active mode' : 'Total session MMR change'}
               >
-                {formatMmrDelta(activeRecord.mmrDelta ?? 0)}
+                {formatMmrDelta(displayRecord.mmrDelta ?? 0)}
               </span>
             )}
           </div>

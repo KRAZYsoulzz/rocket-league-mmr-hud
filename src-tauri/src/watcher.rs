@@ -110,6 +110,8 @@ struct WatcherConfig {
     stats_status: StatsApiStatus,
     active_match_guid: Option<String>,
     active_my_team_num: u8,
+    active_my_team_name: String,
+    active_opp_team_name: String,
     active_playlist_id: i64,
     active_is_online: bool,
     active_is_replay: bool,
@@ -154,6 +156,8 @@ impl Default for WatcherConfig {
             },
             active_match_guid: None,
             active_my_team_num: 0,
+            active_my_team_name: String::new(),
+            active_opp_team_name: String::new(),
             active_playlist_id: -1,
             active_is_online: false,
             active_is_replay: false,
@@ -789,142 +793,176 @@ fn handle_stats_event(
             let _ = app.emit("rl:scoreboard-update", &idle);
             emit_system_status(app, config);
         }
-        StatsEvent::MatchEnded { winner_team_num } => {
-            let (
-                is_online,
-                is_replay,
-                pl_id,
-                pl_key,
-                guid,
-                my_team,
-                scores,
-                arena,
-                overtime,
-                match_players,
-                local_pid,
-                local_name,
-                pre_mmr,
-                lookup_opts,
-            ) = {
+        StatsEvent::MatchEnded {
+            winner_team_num,
+            winner_name,
+        } => {
+            {
                 let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                 cfg.stats_status.last_event = Some("MatchEnded".into());
-                (
-                    cfg.active_is_online,
-                    cfg.active_is_replay,
-                    cfg.active_playlist_id,
-                    cfg.last_playlist.unwrap_or(PlaylistKey::Unknown),
-                    cfg.active_match_guid.clone(),
-                    cfg.active_my_team_num,
-                    cfg.active_scores,
-                    cfg.active_arena.clone(),
-                    cfg.active_overtime,
-                    cfg.active_player_stats.clone(),
-                    cfg.local_log.local_primary_id.clone(),
-                    cfg.local_log.local_player_name.clone(),
-                    cfg.active_local_pre_match_mmr,
-                    LookupOptions {
-                        mmr_api_base: cfg.mmr_api_base.clone(),
-                        rapidapi_key: cfg.rapidapi_key.clone(),
-                    },
-                )
-            };
-
-            if is_online && !is_replay && is_recordable_online_playlist(pl_id) {
-                let won = match winner_team_num {
-                    Some(w) => Some(w == my_team),
-                    None if scores.0 != scores.1 => Some(scores.0 > scores.1),
-                    None => None,
-                };
-                if let Some(did_win) = won {
-                    let recorded = {
-                        let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
-                        let ok = record_match_result_detailed(
-                            &mut sess,
-                            pl_key,
-                            did_win,
-                            guid.as_deref(),
-                            Some(scores.0),
-                            Some(scores.1),
-                            Some(&arena),
-                            overtime,
-                            match_players,
-                            true,
-                        );
-                        if ok {
-                            append_diag_log(
-                                "info",
-                                "session",
-                                &format!(
-                                    "Recorded {} {} ({}-{})",
-                                    pl_key.label(),
-                                    if did_win { "WIN" } else { "LOSS" },
-                                    scores.0,
-                                    scores.1
-                                ),
-                                Some(&json!({ "matchGuid": guid })),
-                            );
-                            let _ = app.emit("rl:session-update", sess.clone());
-                        }
-                        ok
-                    };
-
-                    // Fetch updated live PsyNet MMR ~3.5s after MatchEnded to capture exact +/- MMR delta
-                    if recorded {
-                        if let Some(pid) = local_pid {
-                            let app_m = app.clone();
-                            let sess_m = session.clone();
-                            let guid_m = guid.clone();
-                            let name_m = local_name.unwrap_or_else(|| pid.clone());
-                            std::thread::Builder::new()
-                                .name("rl-postmatch-mmr".into())
-                                .spawn(move || {
-                                    for attempt in 0..2 {
-                                        std::thread::sleep(Duration::from_millis(if attempt == 0 {
-                                            3500
-                                        } else {
-                                            4500
-                                        }));
-                                        let rec = lookup_player_mmr_with_id(
-                                            &name_m,
-                                            Some(&pid),
-                                            None,
-                                            &lookup_opts,
-                                            true,
-                                        );
-                                        if let Some(pl_r) =
-                                            rec.playlists.iter().find(|p| p.key == pl_key)
-                                        {
-                                            let new_mmr = pl_r.rating;
-                                            if attempt == 0 && pre_mmr == Some(new_mmr) {
-                                                // PsyNet hasn't propagated yet; retry once more
-                                                continue;
-                                            }
-                                            let mut s = sess_m
-                                                .lock()
-                                                .unwrap_or_else(|e| e.into_inner());
-                                            if update_session_playlist_mmr(
-                                                &mut s,
-                                                pl_key,
-                                                new_mmr,
-                                                guid_m.as_deref(),
-                                                pre_mmr,
-                                            ) {
-                                                let _ =
-                                                    app_m.emit("rl:session-update", s.clone());
-                                            }
-                                            break;
-                                        }
-                                    }
-                                })
-                                .ok();
-                        }
-                    }
-                }
             }
+            try_record_stats_match_outcome(app, config, session, winner_team_num, winner_name.as_deref());
             emit_system_status(app, config);
         }
         StatsEvent::UpdateState(state) => {
             process_stats_update_state(app, config, session, stats_in_match, monitor_index, state);
+        }
+    }
+}
+
+/// Records a completed online match once (deduplicated strictly by MatchGuid) from either
+/// `UpdateState { bHasWinner: true, Winner }` or `MatchEnded`, capturing the full final
+/// scoreboard and scheduling a post-match PsyNet MMR refresh for exact +/- MMR delta.
+fn try_record_stats_match_outcome(
+    app: &AppHandle,
+    config: &Arc<Mutex<WatcherConfig>>,
+    session: &Arc<Mutex<SessionState>>,
+    winner_team_num: Option<u8>,
+    winner_name: Option<&str>,
+) {
+    let (
+        is_online,
+        is_replay,
+        pl_id,
+        pl_key,
+        guid,
+        my_team,
+        my_team_name,
+        opp_team_name,
+        scores,
+        arena,
+        overtime,
+        match_players,
+        local_pid,
+        local_name,
+        pre_mmr,
+        lookup_opts,
+    ) = {
+        let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            cfg.active_is_online,
+            cfg.active_is_replay,
+            cfg.active_playlist_id,
+            cfg.last_playlist.unwrap_or(PlaylistKey::Unknown),
+            cfg.active_match_guid.clone(),
+            cfg.active_my_team_num,
+            cfg.active_my_team_name.clone(),
+            cfg.active_opp_team_name.clone(),
+            cfg.active_scores,
+            cfg.active_arena.clone(),
+            cfg.active_overtime,
+            cfg.active_player_stats.clone(),
+            cfg.local_log.local_primary_id.clone(),
+            cfg.local_log.local_player_name.clone(),
+            cfg.active_local_pre_match_mmr,
+            LookupOptions {
+                mmr_api_base: cfg.mmr_api_base.clone(),
+                rapidapi_key: cfg.rapidapi_key.clone(),
+            },
+        )
+    };
+
+    if !is_online || is_replay || !is_recordable_online_playlist(pl_id) {
+        return;
+    }
+
+    let won = if let Some(w) = winner_team_num {
+        Some(w == my_team)
+    } else if let Some(wn) = winner_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if !my_team_name.is_empty() && wn.eq_ignore_ascii_case(&my_team_name) {
+            Some(true)
+        } else if !opp_team_name.is_empty() && wn.eq_ignore_ascii_case(&opp_team_name) {
+            Some(false)
+        } else if scores.0 != scores.1 {
+            Some(scores.0 > scores.1)
+        } else {
+            None
+        }
+    } else if scores.0 != scores.1 {
+        Some(scores.0 > scores.1)
+    } else {
+        None
+    };
+
+    let Some(did_win) = won else {
+        return;
+    };
+
+    let recorded = {
+        let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = record_match_result_detailed(
+            &mut sess,
+            pl_key,
+            did_win,
+            guid.as_deref(),
+            Some(scores.0),
+            Some(scores.1),
+            Some(&arena),
+            overtime,
+            match_players,
+            true,
+        );
+        if ok {
+            append_diag_log(
+                "info",
+                "session",
+                &format!(
+                    "Recorded {} {} ({}-{})",
+                    pl_key.label(),
+                    if did_win { "WIN" } else { "LOSS" },
+                    scores.0,
+                    scores.1
+                ),
+                Some(&json!({ "matchGuid": guid, "winner": winner_name })),
+            );
+            let _ = app.emit("rl:session-update", sess.clone());
+        }
+        ok
+    };
+
+    // Fetch updated live PsyNet MMR ~3.5s after match end to capture exact +/- MMR delta
+    if recorded {
+        if let Some(pid) = local_pid {
+            let app_m = app.clone();
+            let sess_m = session.clone();
+            let guid_m = guid.clone();
+            let name_m = local_name.unwrap_or_else(|| pid.clone());
+            std::thread::Builder::new()
+                .name("rl-postmatch-mmr".into())
+                .spawn(move || {
+                    for attempt in 0..2 {
+                        std::thread::sleep(Duration::from_millis(if attempt == 0 {
+                            3500
+                        } else {
+                            4500
+                        }));
+                        let rec = lookup_player_mmr_with_id(
+                            &name_m,
+                            Some(&pid),
+                            None,
+                            &lookup_opts,
+                            true,
+                        );
+                        if let Some(pl_r) = rec.playlists.iter().find(|p| p.key == pl_key) {
+                            let new_mmr = pl_r.rating;
+                            if attempt == 0 && pre_mmr == Some(new_mmr) {
+                                continue;
+                            }
+                            let mut s = sess_m.lock().unwrap_or_else(|e| e.into_inner());
+                            if update_session_playlist_mmr(
+                                &mut s,
+                                pl_key,
+                                new_mmr,
+                                guid_m.as_deref(),
+                                pre_mmr,
+                            ) {
+                                let _ = app_m.emit("rl:session-update", s.clone());
+                            }
+                            break;
+                        }
+                    }
+                })
+                .ok();
         }
     }
 }
@@ -1082,6 +1120,8 @@ fn process_stats_update_state(
                 .ok();
         }
         cfg.active_my_team_num = my_team_num;
+        cfg.active_my_team_name = my_team_raw.name.clone();
+        cfg.active_opp_team_name = opp_team_raw.name.clone();
         cfg.active_playlist_id = state.playlist_id;
         cfg.active_is_online = state.is_online;
         cfg.active_is_replay = state.is_replay;
@@ -1160,6 +1200,15 @@ fn process_stats_update_state(
             if let Some(bm) = boost_to_emit {
                 let _ = app.emit("rl:boost-update", json!({ "players": bm }));
             }
+            if state.has_winner {
+                try_record_stats_match_outcome(
+                    app,
+                    config,
+                    session,
+                    None,
+                    state.winner_name.as_deref(),
+                );
+            }
             return;
         }
 
@@ -1174,6 +1223,15 @@ fn process_stats_update_state(
                     let _ = app.emit("rl:boost-update", json!({ "players": bm }));
                 }
                 let _ = app.emit("rl:scoreboard-update", &updated);
+                if state.has_winner {
+                    try_record_stats_match_outcome(
+                        app,
+                        config,
+                        session,
+                        None,
+                        state.winner_name.as_deref(),
+                    );
+                }
             }
             return;
         }
@@ -1199,6 +1257,9 @@ fn process_stats_update_state(
 
     if let Some(bm) = boost_emit_later {
         let _ = app.emit("rl:boost-update", json!({ "players": bm }));
+    }
+    if state.has_winner {
+        try_record_stats_match_outcome(app, config, session, None, state.winner_name.as_deref());
     }
 
     if !need_lookup || humans.is_empty() {
