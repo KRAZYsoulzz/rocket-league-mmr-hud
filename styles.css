@@ -588,7 +588,8 @@ code, .mono { font-family: var(--font-mono); }
   .hero { padding-top: 70px; }
   .hero-title { font-size: 2.75rem; }
   .ticker-grid { grid-template-columns: repeat(2, 1fr); }
-  .real-pill-float { right: 8px; bottom: -18px; width: 48%; }
+  .real-pill-float { position: static; margin: 10px auto 0; width: min(210px, 78%); animation: none; }
+  .hero-shot-caption { margin-top: 12px; justify-content: center; text-align: center; }
   .sim-pill { align-self: center; flex-wrap: wrap; justify-content: center; }
   .btn-primary { width: 100%; }
   .cta-box { padding: 22px; }
