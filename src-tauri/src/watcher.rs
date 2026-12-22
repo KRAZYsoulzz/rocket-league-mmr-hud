@@ -1170,8 +1170,37 @@ fn process_stats_update_state(
                 }
             }
         }
+        // Merge live human scoreboard stats into active_player_stats so anyone who leaves/forfeits
+        // before MatchEnded/bHasWinner keeps their final recorded line in Match Scoreboard History.
         if !live_stats.is_empty() {
-            cfg.active_player_stats = live_stats;
+            for incoming in live_stats {
+                let inc_key = incoming
+                    .primary_id
+                    .as_deref()
+                    .unwrap_or(&incoming.name)
+                    .to_ascii_lowercase();
+                if let Some(existing) = cfg.active_player_stats.iter_mut().find(|e| {
+                    e.primary_id
+                        .as_deref()
+                        .unwrap_or(&e.name)
+                        .to_ascii_lowercase()
+                        == inc_key
+                }) {
+                    if incoming.score >= existing.score
+                        || incoming.goals >= existing.goals
+                        || incoming.touches >= existing.touches
+                    {
+                        *existing = incoming;
+                    }
+                } else {
+                    cfg.active_player_stats.push(incoming);
+                }
+            }
+            cfg.active_player_stats.sort_by(|a, b| {
+                let ta = if a.team == "blue" { 0u8 } else { 1u8 };
+                let tb = if b.team == "blue" { 0u8 } else { 1u8 };
+                ta.cmp(&tb).then_with(|| b.score.cmp(&a.score))
+            });
         }
 
         // Throttled lightweight boost telemetry emit (~14 Hz max, only when values actually change)

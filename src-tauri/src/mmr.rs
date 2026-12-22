@@ -471,7 +471,7 @@ pub fn resolve_steam_vanity_to_id64(input: &str) -> Option<String> {
     );
     let resp = http_agent()
         .get(&url)
-        .set("User-Agent", "BoostRead-RL-MMR-HUD/2.0")
+        .set("User-Agent", "ScoreWings-RL-MMR-HUD/2.0")
         .call()
         .ok()?;
     let body = resp.into_string().ok()?;
@@ -575,7 +575,7 @@ fn query_mmr_api_v2(base_url: &str, primary_id: &str) -> Result<Vec<PlaylistRati
     match http_agent()
         .get(&url)
         .set("Accept", "application/json")
-        .set("User-Agent", "BoostRead-RL-MMR-HUD/2.0")
+        .set("User-Agent", "ScoreWings-RL-MMR-HUD/2.0")
         .call()
     {
         Ok(resp) => match resp.into_json::<Value>() {
@@ -616,7 +616,7 @@ fn query_rapidapi_ranks(player_query: &str, rapidapi_key: &str) -> Result<Vec<Pl
         .get(&url)
         .set("Accept", "application/json")
         .set("Accept-Encoding", "identity")
-        .set("User-Agent", "BoostRead-RL-MMR-HUD/2.0")
+        .set("User-Agent", "ScoreWings-RL-MMR-HUD/2.0")
         .set("X-RapidAPI-Key", rapidapi_key.trim())
         .set("X-RapidAPI-Host", "rocket-league1.p.rapidapi.com")
         .call()

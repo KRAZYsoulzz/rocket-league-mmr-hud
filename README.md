@@ -1,4 +1,4 @@
-# BoostRead — External Rocket League MMR & Session HUD
+# ScoreWings — External Rocket League MMR & Session HUD
 
 Always-on-top, transparent, click-through Windows companion overlay for Rocket League that displays live MMR, colored rank tags, custom club colors, and per-mode session records automatically — with **zero game injection, zero memory reading, and zero modification of game files** (100% Easy Anti-Cheat safe).
 

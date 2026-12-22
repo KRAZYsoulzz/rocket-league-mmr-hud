@@ -1,6 +1,6 @@
 {
   "name": "rocket-league-mmr-hud",
-  "version": "0.1.13",
+  "version": "0.1.14",
   "private": true,
   "author": "KRAZYsoulzz",
   "description": "Visual-only always-on-top Rocket League MMR overlay with auto playlist detection",

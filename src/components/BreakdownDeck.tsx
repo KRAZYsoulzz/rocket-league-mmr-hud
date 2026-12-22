@@ -141,7 +141,9 @@ export function BreakdownDeck({
 
   const [squadModeFilter, setSquadModeFilter] = useState<PlaylistKey | 'all'>('all');
   const [squadStatView, setSquadStatView] = useState<'totals' | 'avg'>('totals');
+  const [squadRosterFilter, setSquadRosterFilter] = useState<'party' | 'all'>('party');
   const [expandedMatchKey, setExpandedMatchKey] = useState<string | null>(null);
+  const [editingRecords, setEditingRecords] = useState(false);
 
   const totals = totalSessionTotals(session);
   const totalPct = winRatePercent(totals.wins, totals.losses);
@@ -162,12 +164,17 @@ export function BreakdownDeck({
   );
   const effectiveSquadFilter: PlaylistKey | 'all' =
     squadModeFilter === 'all' || playedModes.includes(squadModeFilter) ? squadModeFilter : 'all';
-  const squadStats = aggregateSquadSessionStats(
+  const allSquadStats = aggregateSquadSessionStats(
     recentMatches,
     effectiveSquadFilter,
     localPid,
     localName,
   );
+  const squadStats =
+    squadRosterFilter === 'party'
+      ? allSquadStats.filter((row) => row.isLocal || row.games >= 2)
+      : allSquadStats;
+  const hiddenRandomCount = allSquadStats.length - allSquadStats.filter((row) => row.isLocal || row.games >= 2).length;
   const filteredMatches =
     effectiveSquadFilter === 'all'
       ? recentMatches
@@ -273,13 +280,13 @@ export function BreakdownDeck({
           <div className="flex items-center gap-2.5 min-w-0">
             <img
               src="/art/rl-emblem.jpg"
-              alt="BoostRead"
+              alt="ScoreWings"
               className="w-9 h-9 rounded-lg object-cover border border-sky-400/35 shadow-md shrink-0"
             />
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="font-display text-[16px] font-bold tracking-wider text-white leading-none">
-                  BOOSTREAD
+                  SCOREWINGS
                 </span>
                 <span
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-semibold uppercase tracking-wider border ${
@@ -527,7 +534,7 @@ export function BreakdownDeck({
                       Ready — Waiting for a Rocket League Match
                     </div>
                     <p className="text-[12px] text-slate-400 max-w-md leading-relaxed">
-                      Join any online match and BoostRead will automatically read every player's
+                      Join any online match and ScoreWings will automatically read every player's
                       exact platform ID, custom club colors, playlist, and live MMR — zero buttons
                       required.
                     </p>
@@ -601,58 +608,73 @@ export function BreakdownDeck({
                       </div>
                     </div>
                   </div>
-                  <button
-                    onClick={onResetSession}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-400/35 bg-rose-500/12 hover:bg-rose-500/25 text-[11px] font-semibold text-rose-200 transition"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    Reset Session
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      onClick={() => setEditingRecords((v) => !v)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition ${
+                        editingRecords
+                          ? 'border-sky-400/50 bg-sky-500/20 text-sky-100'
+                          : 'border-white/15 bg-white/5 hover:bg-white/10 text-slate-200'
+                      }`}
+                    >
+                      {editingRecords ? 'Done' : 'Adjust'}
+                    </button>
+                    <button
+                      onClick={onResetSession}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-rose-400/35 bg-rose-500/12 hover:bg-rose-500/25 text-[11px] font-semibold text-rose-200 transition"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Reset
+                    </button>
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-1.5">
                   {ALL_PLAYLISTS.map((pl) => {
                     const rec = session.records[pl.key] ?? { wins: 0, losses: 0, streak: 0 };
+                    const hasGames = rec.wins > 0 || rec.losses > 0;
                     const pct = winRatePercent(rec.wins, rec.losses);
                     const isCurrent = pl.key === activePlaylist;
                     const myRank = localPlaylists?.find((p) => p.key === pl.key);
                     return (
                       <div
                         key={pl.key}
-                        className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border ${
+                        className={`flex flex-col gap-1.5 px-2.5 py-1.5 rounded-lg border transition ${
                           isCurrent
                             ? 'border-amber-400/45 bg-amber-500/10'
-                            : 'border-white/10 bg-white/[0.025]'
+                            : hasGames
+                              ? 'border-white/15 bg-white/[0.04]'
+                              : 'border-white/[0.07] bg-white/[0.015] opacity-75'
                         }`}
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0">
                           <RankEmblem
                             tierName={myRank?.tierName}
-                            size={32}
+                            size={26}
                             title={
                               myRank
                                 ? `${myRank.tierName}${myRank.divisionName ? ` · ${myRank.divisionName}` : ''} (${myRank.rating})`
                                 : 'Unranked'
                             }
                           />
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-[12px] font-semibold text-white truncate">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1">
+                              <span className="text-[11.5px] font-semibold text-white truncate">
                                 {pl.label}
                               </span>
                               {isCurrent && (
-                                <span className="text-[8.5px] uppercase px-1 rounded bg-amber-400/25 text-amber-200 font-bold shrink-0">
+                                <span className="text-[8px] uppercase px-1 rounded bg-amber-400/25 text-amber-200 font-bold shrink-0">
                                   Active
                                 </span>
                               )}
                             </div>
-                            <div className="flex items-center gap-2 mt-0.5 text-[11.5px] font-mono-num flex-wrap">
+                            <div className="flex items-center gap-1.5 mt-0.5 text-[10.5px] font-mono-num flex-wrap leading-tight">
                               <span className="text-emerald-300 font-bold">{rec.wins}W</span>
                               <span className="text-rose-300 font-bold">{rec.losses}L</span>
                               {pct != null && <span className="text-slate-300">{pct}%</span>}
                               {rec.streak > 0 && (
                                 <span
-                                  className={`inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[10px] font-bold border leading-none ${
+                                  className={`inline-flex items-center gap-0.5 px-1 py-px rounded text-[9px] font-bold border leading-none ${
                                     rec.streak >= 2
                                       ? 'bg-amber-500/18 border-amber-400/40 text-amber-200'
                                       : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
@@ -662,18 +684,18 @@ export function BreakdownDeck({
                                 </span>
                               )}
                               {rec.streak < 0 && (
-                                <span className="inline-flex items-center px-1.5 py-px rounded text-[10px] font-bold border bg-rose-500/18 border-rose-400/40 text-rose-200 leading-none">
+                                <span className="inline-flex items-center px-1 py-px rounded text-[9px] font-bold border bg-rose-500/18 border-rose-400/40 text-rose-200 leading-none">
                                   Loss {Math.abs(rec.streak)}
                                 </span>
                               )}
                               {myRank && (
-                                <span className="text-[10px] text-slate-400 font-semibold">
+                                <span className="text-[9.5px] text-slate-400 font-semibold">
                                   {myRank.rating}
                                 </span>
                               )}
                               {(rec.mmrDelta ?? 0) !== 0 && (
                                 <span
-                                  className={`text-[10px] font-bold ${
+                                  className={`text-[9.5px] font-bold ${
                                     (rec.mmrDelta ?? 0) > 0 ? 'text-emerald-300' : 'text-rose-300'
                                   }`}
                                 >
@@ -684,48 +706,54 @@ export function BreakdownDeck({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <div className="inline-flex items-center rounded border border-emerald-400/25 bg-black/35 overflow-hidden">
-                            <span className="px-1 text-[9px] font-bold text-emerald-300/80 border-r border-white/10">
-                              W
-                            </span>
-                            <button
-                              onClick={() => onAdjustRecord(pl.key, -1, 0)}
-                              disabled={rec.wins === 0}
-                              title="Subtract 1 win"
-                              className="w-[18px] h-[20px] text-[11px] font-bold text-slate-300 hover:bg-white/10 disabled:opacity-25 transition leading-none"
-                            >
-                              -
-                            </button>
-                            <button
-                              onClick={() => onAdjustRecord(pl.key, 1, 0)}
-                              title="Add 1 win"
-                              className="w-[18px] h-[20px] text-[11px] font-bold text-emerald-200 bg-emerald-500/15 hover:bg-emerald-500/30 transition leading-none"
-                            >
-                              +
-                            </button>
+                        {editingRecords && (
+                          <div className="flex items-center gap-1.5 pt-1 border-t border-white/10">
+                            <div className="flex-1 inline-flex items-center justify-between rounded border border-emerald-400/25 bg-black/35 overflow-hidden">
+                              <span className="px-1.5 text-[9px] font-bold text-emerald-300/80 border-r border-white/10">
+                                Win
+                              </span>
+                              <div className="flex items-center">
+                                <button
+                                  onClick={() => onAdjustRecord(pl.key, -1, 0)}
+                                  disabled={rec.wins === 0}
+                                  title="Subtract 1 win"
+                                  className="w-[20px] h-[20px] text-[11px] font-bold text-slate-300 hover:bg-white/10 disabled:opacity-25 transition leading-none"
+                                >
+                                  -
+                                </button>
+                                <button
+                                  onClick={() => onAdjustRecord(pl.key, 1, 0)}
+                                  title="Add 1 win"
+                                  className="w-[20px] h-[20px] text-[11px] font-bold text-emerald-200 bg-emerald-500/15 hover:bg-emerald-500/30 transition leading-none"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            </div>
+                            <div className="flex-1 inline-flex items-center justify-between rounded border border-rose-400/25 bg-black/35 overflow-hidden">
+                              <span className="px-1.5 text-[9px] font-bold text-rose-300/80 border-r border-white/10">
+                                Loss
+                              </span>
+                              <div className="flex items-center">
+                                <button
+                                  onClick={() => onAdjustRecord(pl.key, 0, -1)}
+                                  disabled={rec.losses === 0}
+                                  title="Subtract 1 loss"
+                                  className="w-[20px] h-[20px] text-[11px] font-bold text-slate-300 hover:bg-white/10 disabled:opacity-25 transition leading-none"
+                                >
+                                  -
+                                </button>
+                                <button
+                                  onClick={() => onAdjustRecord(pl.key, 0, 1)}
+                                  title="Add 1 loss"
+                                  className="w-[20px] h-[20px] text-[11px] font-bold text-rose-200 bg-rose-500/15 hover:bg-rose-500/30 transition leading-none"
+                                >
+                                  +
+                                </button>
+                              </div>
+                            </div>
                           </div>
-                          <div className="inline-flex items-center rounded border border-rose-400/25 bg-black/35 overflow-hidden">
-                            <span className="px-1 text-[9px] font-bold text-rose-300/80 border-r border-white/10">
-                              L
-                            </span>
-                            <button
-                              onClick={() => onAdjustRecord(pl.key, 0, -1)}
-                              disabled={rec.losses === 0}
-                              title="Subtract 1 loss"
-                              className="w-[18px] h-[20px] text-[11px] font-bold text-slate-300 hover:bg-white/10 disabled:opacity-25 transition leading-none"
-                            >
-                              -
-                            </button>
-                            <button
-                              onClick={() => onAdjustRecord(pl.key, 0, 1)}
-                              title="Add 1 loss"
-                              className="w-[18px] h-[20px] text-[11px] font-bold text-rose-200 bg-rose-500/15 hover:bg-rose-500/30 transition leading-none"
-                            >
-                              +
-                            </button>
-                          </div>
-                        </div>
+                        )}
                       </div>
                     );
                   })}
@@ -751,6 +779,29 @@ export function BreakdownDeck({
                       })()}
                     </div>
                     <div className="flex items-center gap-1.5 flex-wrap">
+                      <div className="inline-flex rounded-md border border-white/12 bg-black/40 p-0.5 text-[10px] font-semibold">
+                        <button
+                          onClick={() => setSquadRosterFilter('party')}
+                          className={`px-2 py-0.5 rounded transition ${
+                            squadRosterFilter === 'party'
+                              ? 'bg-sky-500/25 text-sky-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                          title="Show you and repeat teammates (2+ games together)"
+                        >
+                          Party Only{hiddenRandomCount > 0 && squadRosterFilter === 'party' ? ` (-${hiddenRandomCount})` : ''}
+                        </button>
+                        <button
+                          onClick={() => setSquadRosterFilter('all')}
+                          className={`px-2 py-0.5 rounded transition ${
+                            squadRosterFilter === 'all'
+                              ? 'bg-sky-500/25 text-sky-200'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          All Teammates
+                        </button>
+                      </div>
                       <div className="inline-flex rounded-md border border-white/12 bg-black/40 p-0.5 text-[10px] font-semibold">
                         <button
                           onClick={() => setSquadStatView('totals')}

@@ -834,5 +834,5 @@ pub fn run() {
             updater_install,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running BoostRead RL MMR HUD");
+        .expect("error while running ScoreWings");
 }

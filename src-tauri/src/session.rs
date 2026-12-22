@@ -1,5 +1,7 @@
 use crate::scoreboard::PlaylistKey;
-use crate::storage::{data_dir, read_json_file, write_json_atomic};
+#[cfg(not(test))]
+use crate::storage::write_json_atomic;
+use crate::storage::{data_dir, read_json_file};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -105,6 +107,12 @@ pub fn load_session() -> SessionState {
 }
 
 pub fn save_session(state: &SessionState) {
+    #[cfg(test)]
+    {
+        let _ = state;
+        return;
+    }
+    #[cfg(not(test))]
     if let Ok(val) = serde_json::to_value(state) {
         let _ = write_json_atomic(&session_file(), &val);
     }

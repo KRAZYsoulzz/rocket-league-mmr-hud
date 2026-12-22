@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { BreakdownDeck, type DeckTab } from './components/BreakdownDeck';
 import { HudWings } from './components/HudWings';
 import { DEMO_BOOST, DEMO_SESSION, DEMO_SNAPSHOT } from './lib/playlists';
@@ -74,7 +74,7 @@ export default function App() {
 
   // Cached local player ratings (for Session Record rank emblems even outside a match)
   const [localPlayerMmr, setLocalPlayerMmr] = useState<PlayerMmrRecord | null>(null);
-  const [fetchedLocalPid, setFetchedLocalPid] = useState<string>('');
+  const fetchedLocalPidRef = useRef<string>('');
   const [boostByPid, setBoostByPid] = useState<Record<string, PlayerBoostState>>(
     inDesktop ? {} : DEMO_BOOST,
   );
@@ -189,18 +189,23 @@ export default function App() {
     );
     if (inLobby?.mmr && inLobby.mmr.playlists.length > 0) {
       setLocalPlayerMmr(inLobby.mmr);
-      if (localPid) setFetchedLocalPid(localPid);
+      if (localPid) fetchedLocalPidRef.current = localPid;
       return;
     }
-    if (!inDesktop || !localPid || fetchedLocalPid === localPid) return;
+    if (!inDesktop || !localPid || fetchedLocalPidRef.current === localPid) return;
     let cancelled = false;
-    setFetchedLocalPid(localPid);
+    fetchedLocalPidRef.current = localPid;
     void bridge
       .lookupPlayer(localPid, 'auto', settings.rapidApiKey || undefined, false)
       .then((res) => {
         if (!cancelled && res && res.playlists.length > 0) {
           setLocalPlayerMmr(res);
+        } else if (!cancelled) {
+          fetchedLocalPidRef.current = '';
         }
+      })
+      .catch(() => {
+        if (!cancelled) fetchedLocalPidRef.current = '';
       });
     return () => {
       cancelled = true;
@@ -210,7 +215,6 @@ export default function App() {
     snapshot.players,
     telemetry?.localPrimaryId,
     telemetry?.localPlayerName,
-    fetchedLocalPid,
     settings.rapidApiKey,
   ]);
 
