@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BoostRead — Live Rocket League MMR &amp; Session HUD</title>
+  <meta
+    name="description"
+    content="Free, zero-injection Rocket League overlay showing live lobby MMR, colored rank tags, club colors, nightly squad stats, and box-score match history."
+  />
+  <meta name="theme-color" content="#060a11" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="BoostRead — Live Rocket League MMR &amp; Session HUD" />
+  <meta
+    property="og:description"
+    content="External always-on-top Windows overlay for Rocket League. Zero injection, zero memory reading, no BakkesMod needed. Free &amp; open source."
+  />
+  <meta property="og:image" content="./assets/hero-stadium.jpg" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="BoostRead — Rocket League MMR Overlay" />
+  <meta
+    name="twitter:description"
+    content="Live scoreboard MMR wings, session W/L pill, nightly squad stats &amp; full box-score history. 100% EAC safe."
+  />
+  <meta name="twitter:image" content="./assets/hero-stadium.jpg" />
+
+  <link rel="icon" type="image/png" href="./assets/boostread-icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:ital,wght@0,600;0,700;0,800;1,700;1,800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700;800&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <canvas id="arena-sparks" aria-hidden="true"></canvas>
+
+  <!-- Header -->
+  <header class="site-nav" id="top">
+    <a href="#top" class="brand" aria-label="BoostRead Home">
+      <img src="./assets/boostread-icon.png" alt="" class="brand-icon" />
+      <span class="brand-text">
+        <span class="brand-title">BOOST<span class="brand-accent">READ</span></span>
+        <span class="brand-sub">ROCKET LEAGUE MMR HUD</span>
+      </span>
+    </a>
+
+    <nav class="nav-links" aria-label="Primary">
+      <a href="#sandbox">Live Wings</a>
+      <a href="#gallery">Screenshots</a>
+      <a href="#how">How It Works</a>
+      <a href="#setup">Setup</a>
+    </nav>
+
+    <div class="nav-actions">
+      <a
+        href="https://github.com/KRAZYsoulzz/rocket-league-mmr-hud/releases/latest"
+        class="btn btn-nav js-dl-link"
+      >
+        <span>&#8681; Download</span>
+      </a>
+    </div>
+  </header>
+
+  <main>
+    <!-- ===================== HERO ===================== -->
+    <section class="hero" aria-label="Hero">
+      <div class="hero-art" aria-hidden="true">
+        <img src="./assets/hero-stadium.jpg" alt="" class="hero-img" />
+        <div class="hero-shade"></div>
+      </div>
+
+      <div class="container hero-inner">
+        <div class="hero-pill">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span id="hero-ver">v0.1.13 LIVE</span>
+          <span class="sep">&bull;</span>
+          <span>NO BAKKESMOD NEEDED</span>
+          <span class="sep">&bull;</span>
+          <span id="hero-dl-count">40+ DOWNLOADS</span>
+        </div>
+
+        <h1 class="hero-title">
+          <span class="t-blue">LIVE</span>
+          LOBBY MMR.
+          <span class="t-orange">ZERO</span>
+          INJECTION.
+        </h1>
+
+        <p class="hero-desc">
+          An ultra-light Windows overlay that hugs your Rocket League scoreboard with every
+          player&apos;s live MMR, colored rank &amp; division tags, custom club colors, nightly
+          squad stats, and full box-score history.
+        </p>
+
+        <div class="hero-ctas">
+          <a
+            href="https://github.com/KRAZYsoulzz/rocket-league-mmr-hud/releases/latest"
+            class="btn btn-primary js-dl-link"
+          >
+            <span class="btn-shine" aria-hidden="true"></span>
+            <span class="btn-stack">
+              <span class="btn-main">&#9660; Download Free for Windows</span>
+              <span class="btn-meta" id="dl-meta">v0.1.13 &bull; 22.6 MB &bull; Auto-Updates</span>
+            </span>
+          </a>
+          <a href="#sandbox" class="btn btn-outline">
+            Try Live Scoreboard Wings &darr;
+          </a>
+        </div>
+
+        <div class="share-strip">
+          <span class="share-lbl">LOBBY LINK:</span>
+          <code id="share-url">boostread-hud.netlify.app</code>
+          <button type="button" class="copy-chip" data-copy-target="share-url" data-label="Link">Copy</button>
+        </div>
+
+        <!-- Real Scoreboard Wings + Session Pill Showcase -->
+        <div class="hero-showcase" id="hero-tilt">
+          <div class="real-wings-card">
+            <img
+              src="./assets/wings-closeup.jpg"
+              alt="Actual BoostRead MMR wings hugging the Rocket League scoreboard showing Champion II and Champion III live MMR"
+            />
+            <div class="real-pill-float">
+              <img
+                src="./assets/session-pill.png"
+                alt="Live 2v2 Session Pill showing 12W - 3L, 80%, +84 MMR"
+              />
+            </div>
+          </div>
+          <div class="hero-shot-caption mono">
+            <span><i class="live-dot"></i> ACTUAL IN-GAME CAPTURE</span>
+            <span>STM &bull; EPC &bull; PSN &bull; XBOX &bull; SWITCH</span>
+          </div>
+        </div>
+
+        <div class="hero-trust">
+          <span><b>&#10003;</b> 100% EAC Safe</span>
+          <span><b>&#10003;</b> Official Stats API</span>
+          <span><b>&#10003;</b> Free Zero-Key MMR</span>
+          <span><b>&#10003;</b> Dual-Monitor Ready</span>
+          <span><b>&#10003;</b> Open Source</span>
+        </div>
+      </div>
+
+      <!-- Ticker -->
+      <div class="ticker">
+        <div class="container ticker-grid">
+          <div><strong class="mono">5</strong><span>PLATFORMS TRACKED</span></div>
+          <div><strong class="mono">9</strong><span>PLAYLISTS &amp; EXTRA MODES</span></div>
+          <div><strong class="mono">~250ms</strong><span>LIVE MMR LOOKUP</span></div>
+          <div><strong class="mono" id="stat-dls">40+</strong><span>WINDOWS DOWNLOADS</span></div>
+          <div><strong class="mono">0%</strong><span>GAME INJECTION</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== INTERACTIVE SCOREBOARD WING SANDBOX ===================== -->
+    <section class="section sandbox-sec" id="sandbox">
+      <div class="sec-bg" aria-hidden="true">
+        <img src="./assets/telemetry-bg.jpg" alt="" />
+        <div class="sec-bg-fade"></div>
+      </div>
+
+      <div class="container">
+        <div class="sec-head">
+          <span class="kicker">INTERACTIVE PREVIEW</span>
+          <h2>Test the <span class="t-blue">Scoreboard</span> <span class="t-orange">Wings</span> Live</h2>
+          <p>
+            Swap club colors, toggle rank tags, adjust wing opacity, and log a win or loss to watch
+            BoostRead&apos;s live session pill update exactly like it does mid-game.
+          </p>
+        </div>
+
+        <!-- Live Interactive Scoreboard Stage -->
+        <div class="sb-stage" id="sb-stage" style="--left-accent:#f97316; --right-accent:#38bdf8; --wing-opacity:0.94; --wing-scale:1;">
+          <!-- Floating Session Pill -->
+          <div class="sim-pill" id="sim-pill">
+            <span class="live-dot"></span>
+            <span class="sp-mode">2V2 SESSION</span>
+            <span class="sp-streak" id="sp-streak">W2</span>
+            <div class="sp-nums mono">
+              <b class="w" id="sp-w">12W</b>
+              <span>-</span>
+              <b class="l" id="sp-l">3L</b>
+              <span class="pct" id="sp-pct">80%</span>
+              <b class="mmr pos" id="sp-mmr">+84</b>
+            </div>
+          </div>
+
+          <!-- Scoreboard + Flanking Wings -->
+          <div class="sb-row">
+            <div class="wing wing-left">
+              <div class="wing-top mono">2V2 MMR &bull; YOUR TEAM</div>
+              <div class="w-player">
+                <span class="plat">STM</span>
+                <span class="pname">Soulzz</span>
+                <span class="rtag" id="rt-1">Champ II &bull; Div IV</span>
+                <strong class="pmmr mono" id="mmr-self">1300</strong>
+              </div>
+              <div class="w-player">
+                <span class="plat">EPC</span>
+                <span class="pname">KRAZYdako</span>
+                <span class="rtag" id="rt-2">Champ II &bull; Div IV</span>
+                <strong class="pmmr mono" id="mmr-mate">1314</strong>
+              </div>
+            </div>
+
+            <div class="sb-core mono">
+              <div class="sb-score sb-o" id="score-l">2</div>
+              <div class="sb-clock">1:42</div>
+              <div class="sb-score sb-b" id="score-r">1</div>
+            </div>
+
+            <div class="wing wing-right">
+              <div class="wing-top mono">2V2 MMR &bull; OPPONENTS</div>
+              <div class="w-player rev">
+                <strong class="pmmr mono">1304</strong>
+                <span class="rtag rt-c3" id="rt-3">Champ III &bull; Div I</span>
+                <span class="pname">AlvarezGabo02</span>
+                <span class="plat">PSN</span>
+              </div>
+              <div class="w-player rev">
+                <strong class="pmmr mono">1310</strong>
+                <span class="rtag" id="rt-4">Champ II &bull; Div IV</span>
+                <span class="pname">SH4D0w_key</span>
+                <span class="plat">PSN</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sandbox Controls -->
+        <div class="sb-controls">
+          <div class="sbc-group">
+            <label>CLUB COLORS</label>
+            <div class="swatch-row" id="club-swatches">
+              <button type="button" class="sw active" data-l="#f97316" data-r="#38bdf8">Orange / Blue</button>
+              <button type="button" class="sw" data-l="#ef4444" data-r="#22d3ee">Crimson / Cyan</button>
+              <button type="button" class="sw" data-l="#eab308" data-r="#a855f7">Gold / Violet</button>
+              <button type="button" class="sw" data-l="#22c55e" data-r="#ec4899">Lime / Pink</button>
+            </div>
+          </div>
+
+          <div class="sbc-group">
+            <label>MATCH SIMULATOR</label>
+            <div class="sim-btns">
+              <button type="button" class="sim-btn sim-win" id="btn-win">+ Win (+9 MMR)</button>
+              <button type="button" class="sim-btn sim-loss" id="btn-loss">+ Loss (&minus;9 MMR)</button>
+              <button type="button" class="sim-btn sim-reset" id="btn-reset">Reset</button>
+            </div>
+          </div>
+
+          <div class="sbc-group sbc-sliders">
+            <div class="sl-row">
+              <label for="sl-opacity">OPACITY <span class="mono" id="op-val">94%</span></label>
+              <input id="sl-opacity" type="range" min="45" max="100" value="94" />
+            </div>
+            <label class="toggle-lbl">
+              <input id="tg-rank" type="checkbox" checked />
+              <span>Show Rank &amp; Division Tags</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== REAL SCREENSHOT GALLERY ===================== -->
+    <section class="section" id="gallery">
+      <div class="container">
+        <div class="sec-head">
+          <span class="kicker">ACTUAL IN-GAME SHOTS</span>
+          <h2>See Every Panel of <span class="t-orange">BoostRead</span></h2>
+          <p>Tap any tab to explore the real app running live on Rocket League.</p>
+        </div>
+
+        <div class="gal-tabs" role="tablist" aria-label="App screenshots">
+          <button type="button" role="tab" class="gtab active" data-shot="ingame-match.jpg" data-cap="In-game scoreboard wings + compact top-right session pill during a live Competitive 2v2 match.">In-Game HUD</button>
+          <button type="button" role="tab" class="gtab" data-shot="lobby-breakdown.jpg" data-cap="F10 Lobby Breakdown showing live MMR &amp; divisions across all 9 playlists (1v1, 2v2, 3v3, Extra Modes, Tournament, Casual).">Lobby Breakdown</button>
+          <button type="button" role="tab" class="gtab" data-shot="session-squad.jpg" data-cap="Session Record with per-mode W/L, win streak, net MMR, and Nightly Squad Stats comparing you &amp; your duo.">Squad Stats</button>
+          <button type="button" role="tab" class="gtab" data-shot="match-history.jpg" data-cap="Expandable Match Scoreboard History with full box scores (Score, Goals, Assists, Saves, Shots, Demos) per match.">Box Scores</button>
+          <button type="button" role="tab" class="gtab" data-shot="settings-panel.jpg" data-cap="Alignment sliders, Dual-Monitor selector, Official Stats API status, PaddleOCR fallback, and 1-click Auto-Updates.">Settings</button>
+          <button type="button" role="tab" class="gtab" data-shot="main-menu.jpg" data-cap="Clean minimal presence on the main menu — just your tiny 2v2 Session Pill tucked in the corner.">Main Menu</button>
+        </div>
+
+        <div class="gal-frame">
+          <img id="gal-img" src="./assets/ingame-match.jpg" alt="BoostRead screenshot preview" />
+          <div class="gal-cap" id="gal-cap">
+            In-game scoreboard wings + compact top-right session pill during a live Competitive 2v2 match.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== HOW IT WORKS (4 PILLARS) ===================== -->
+    <section class="section how-sec" id="how">
+      <div class="container">
+        <div class="sec-head">
+          <span class="kicker">CLEAN &bull; TRANSPARENT &bull; EAC SAFE</span>
+          <h2>Built the <span class="t-blue">Right Way</span></h2>
+          <p>Zero DLL injection. Zero memory reading. Zero modified game files. Works on Steam &amp; Epic.</p>
+        </div>
+
+        <div class="pillar-grid">
+          <article class="pillar">
+            <div class="p-num mono">01</div>
+            <h3>Official Stats API</h3>
+            <p>
+              Reads live match state straight from Rocket League&apos;s built-in local Stats API
+              (<code>127.0.0.1:49123</code>) — exact platform IDs, teams, club hex colors, and
+              deduplicated W/L tracking.
+            </p>
+          </article>
+          <article class="pillar">
+            <div class="p-num mono">02</div>
+            <h3>Read-Only Launch.log</h3>
+            <p>
+              Detects your local account ID automatically so <strong>your team always stays on the
+              left wing</strong> and opponents on the right — no manual setup needed.
+            </p>
+          </article>
+          <article class="pillar">
+            <div class="p-num mono">03</div>
+            <h3>Free Zero-Key MMR</h3>
+            <p>
+              Pulls live MMR, Rank, and Division across all playlists in ~250ms via
+              <code>mmr.kmdw.dev</code> + Steam XML (optional RapidAPI key for extra stats &amp;
+              manual lookups).
+            </p>
+          </article>
+          <article class="pillar">
+            <div class="p-num mono">04</div>
+            <h3>PaddleOCR Fallback</h3>
+            <p>
+              If the Stats API isn&apos;t connected, built-in local OCR steps in automatically —
+              reading the lobby panel, scoreboard, and win/loss banners.
+            </p>
+          </article>
+        </div>
+
+        <div class="hotkey-bar">
+          <div><kbd>F10</kbd><span>Toggle Full Breakdown Deck</span></div>
+          <div><kbd>F8</kbd><span>Click-Through Lock</span></div>
+          <div><kbd>F9</kbd><span>Realign / Manual Scan</span></div>
+          <div><kbd>ESC</kbd><span>Close Deck</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===================== SETUP + FINAL CTA ===================== -->
+    <section class="section" id="setup">
+      <div class="container">
+        <div class="cta-box">
+          <div class="cta-left">
+            <span class="kicker">WINDOWS 10 / 11 &bull; FREE FOREVER</span>
+            <h2>Stop Alt-Tabbing Between Matches.</h2>
+            <p>
+              Built by <strong>Gage Ewalt (KRAZYsoulzz)</strong>. Native Rust/Tauri (~23 MB),
+              auto-updates straight from GitHub, handles mixed-res dual monitors cleanly, and is
+              100% open source.
+            </p>
+            <details class="ss-note">
+              <summary>First install shows Windows SmartScreen?</summary>
+              <p>
+                Standard for new unsigned indie apps — click <strong>More info &rarr; Run anyway</strong>,
+                or inspect/build from source on GitHub anytime. Run Rocket League in
+                <strong>Borderless</strong> display mode so the overlay floats cleanly on top.
+              </p>
+            </details>
+          </div>
+          <div class="cta-right">
+            <a
+              href="https://github.com/KRAZYsoulzz/rocket-league-mmr-hud/releases/latest"
+              class="btn btn-primary btn-lg js-dl-link"
+            >
+              <span class="btn-shine" aria-hidden="true"></span>
+              <span class="btn-main">&#9660; Download BoostRead</span>
+              <span class="btn-meta" id="cta-meta">v0.1.13 &bull; 22.6 MB &bull; Free &amp; Open Source</span>
+            </a>
+            <a
+              href="https://github.com/KRAZYsoulzz/rocket-league-mmr-hud"
+              target="_blank"
+              rel="noopener"
+              class="btn btn-outline"
+            >
+              View Source on GitHub &rarr;
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container foot-inner">
+      <p><strong>BoostRead</strong> &bull; Fan-made external overlay for Rocket League. Not affiliated with Psyonix or Epic Games.</p>
+      <p class="foot-links">
+        <a href="https://github.com/KRAZYsoulzz/rocket-league-mmr-hud/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/KRAZYsoulzz/rocket-league-mmr-hud/issues" target="_blank" rel="noopener">Issues</a>
+        <a href="#top">Top &uarr;</a>
+      </p>
+    </div>
+  </footer>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="./app.js"></script>
+</body>
+</html>
