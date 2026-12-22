@@ -1369,6 +1369,26 @@ export function BreakdownDeck({
                           className="w-full h-1.5 accent-sky-400 cursor-pointer"
                         />
                       </label>
+
+                      <label className="col-span-2 flex flex-col gap-0.5 pt-0.5 border-t border-white/10">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="text-slate-300 font-medium">Session Card Size</span>
+                          <span className="font-mono-num text-sky-300 font-bold">
+                            {Math.round((settings.recordCardScale ?? 1.15) * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.75}
+                          max={1.8}
+                          step={0.05}
+                          value={settings.recordCardScale ?? 1.15}
+                          onChange={(e) =>
+                            updateSettings({ recordCardScale: Number(e.target.value) })
+                          }
+                          className="w-full h-1.5 accent-sky-400 cursor-pointer"
+                        />
+                      </label>
                     </div>
                   </div>
 
@@ -1403,6 +1423,78 @@ export function BreakdownDeck({
                       className="w-4 h-4 shrink-0 accent-sky-400"
                     />
                   </label>
+
+                  <div className="flex flex-col gap-1.5 p-2.5 rounded-lg bg-white/[0.03] border border-white/10">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-white text-[11.5px]">
+                          Special Modes Comp Rating
+                        </div>
+                        <div className="text-[10px] text-slate-400">
+                          In Casual, Extra Modes &amp; Tournaments.
+                        </div>
+                      </div>
+                      <div className="inline-flex rounded-md border border-white/12 bg-black/40 p-0.5 text-[9.5px] font-semibold shrink-0">
+                        {(
+                          [
+                            { id: 'off', label: 'Off' },
+                            { id: 'alongside', label: 'Side Pill' },
+                            { id: 'replace', label: 'Replace' },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => updateSettings({ extraModeCompDisplay: opt.id })}
+                            className={`px-2 py-0.5 rounded transition ${
+                              (settings.extraModeCompDisplay ?? 'off') === opt.id
+                                ? 'bg-sky-500/25 text-sky-200'
+                                : 'text-slate-400 hover:text-slate-200'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {(settings.extraModeCompDisplay ?? 'off') !== 'off' && (
+                      <div className="flex items-center gap-1.5 pt-0.5">
+                        <span className="text-[10px] text-slate-400 mr-0.5">Show:</span>
+                        {(
+                          [
+                            { key: 'ranked_1v1', label: '1v1' },
+                            { key: 'ranked_2v2', label: '2v2' },
+                            { key: 'ranked_3v3', label: '3v3' },
+                          ] as const
+                        ).map((opt) => {
+                          const current = settings.extraModeCompPlaylists ?? ['ranked_2v2'];
+                          const active = current.includes(opt.key);
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => {
+                                const next = active
+                                  ? current.filter((k) => k !== opt.key)
+                                  : [...current, opt.key];
+                                updateSettings({ extraModeCompPlaylists: next });
+                              }}
+                              className={`px-2 py-0.5 rounded border text-[10px] font-semibold transition ${
+                                active
+                                  ? 'border-sky-400/50 bg-sky-500/20 text-sky-100'
+                                  : 'border-white/10 bg-black/30 text-slate-400 hover:text-slate-200'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                        {(settings.extraModeCompPlaylists?.length ?? 0) === 0 && (
+                          <span className="text-[9.5px] text-amber-300 ml-1">Pick at least one</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
 
                   <label className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-white/[0.03] border border-white/10 cursor-pointer">
                     <div className="min-w-0">

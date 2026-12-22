@@ -26,9 +26,12 @@ const DEFAULT_SETTINGS: AppSettings = {
   hudScale: 1.0,
   hudOffsetX: 0,
   hudOffsetY: 0,
+  recordCardScale: 1.15,
   showPeak: true,
   showDivision: true,
   showBoost: true,
+  extraModeCompDisplay: 'alongside',
+  extraModeCompPlaylists: ['ranked_2v2'],
   playlistOverride: 'auto',
 };
 

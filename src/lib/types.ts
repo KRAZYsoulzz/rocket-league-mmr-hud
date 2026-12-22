@@ -92,9 +92,15 @@ export interface AppSettings {
   hudOffsetX: number;
   /** Manual vertical wing offset in px (-40 .. +80; positive = down) */
   hudOffsetY: number;
+  /** Multiplier for the top-right Win/Loss session card (0.75 .. 1.80) */
+  recordCardScale?: number;
   showPeak: boolean;
   showDivision: boolean;
   showBoost: boolean;
+  /** When playing Casual / Extra Modes / Tournaments, show or swap in selected competitive rating(s). */
+  extraModeCompDisplay: 'off' | 'alongside' | 'replace';
+  /** Which competitive playlists to show alongside or in place of special modes. */
+  extraModeCompPlaylists: PlaylistKey[];
   playlistOverride: PlaylistKey | 'auto';
 }
 

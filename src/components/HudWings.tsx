@@ -48,7 +48,9 @@ export function HudWings({
   const leftPlayers = snapshot.players.filter((p) => p.team === 'blue');
   const rightPlayers = snapshot.players.filter((p) => p.team === 'orange');
   const hasLobby = leftPlayers.length > 0 || rightPlayers.length > 0;
-  const isSolo = Math.max(leftPlayers.length, rightPlayers.length) <= 1;
+  const maxTeamSize = Math.max(leftPlayers.length, rightPlayers.length);
+  const isSolo = maxTeamSize <= 1;
+  const isDuo = maxTeamSize === 2;
 
   const leftStyle = buildWingSurfaceStyle(snapshot.leftTeam?.primaryColor, 'left');
   const rightStyle = buildWingSurfaceStyle(snapshot.rightTeam?.primaryColor, 'right');
@@ -82,16 +84,49 @@ export function HudWings({
   const showModeRecord = displayPlaylist != null;
   const activeWinPct = winRatePercent(displayRecord.wins, displayRecord.losses);
 
+  const isSpecialMode = !['ranked_1v1', 'ranked_2v2', 'ranked_3v3', 'unknown'].includes(
+    activePlaylist,
+  );
+  const compDisplayMode = settings.extraModeCompDisplay ?? 'off';
+  const selectedCompPlaylists = (settings.extraModeCompPlaylists ?? ['ranked_2v2']).filter(
+    (k): k is PlaylistKey => k === 'ranked_1v1' || k === 'ranked_2v2' || k === 'ranked_3v3',
+  );
+  const useCompReplace =
+    isSpecialMode && compDisplayMode === 'replace' && selectedCompPlaylists.length > 0;
+  const primaryDisplayPlaylist: PlaylistKey = useCompReplace
+    ? selectedCompPlaylists[0]
+    : activePlaylist;
+  const sidePillPlaylists: PlaylistKey[] =
+    isSpecialMode && compDisplayMode === 'alongside'
+      ? selectedCompPlaylists
+      : useCompReplace
+        ? selectedCompPlaylists.slice(1)
+        : [];
+  const wingHeaderLabel = useCompReplace
+    ? `${playlistShort(primaryDisplayPlaylist)} MMR`
+    : `${playlistShort(activePlaylist)} MMR`;
+
   const renderRow = (p: PlayerLiveEntry, align: 'left' | 'right', accentTextColor: string) => {
-    const ratingObj = getRatingForPlaylist(p.mmr?.playlists, activePlaylist);
+    const ratingObj = getRatingForPlaylist(p.mmr?.playlists, primaryDisplayPlaylist);
     const loading = p.mmr == null;
     const plat = platformBadge(p.platform ?? p.mmr?.platform);
     const ratingText = ratingObj ? String(ratingObj.rating) : loading ? '...' : '\u2014';
 
+    const sidePills = sidePillPlaylists
+      .map((plKey) => {
+        const hit = p.mmr?.playlists?.find((pl) => pl.key === plKey);
+        return hit ? { plKey, rating: hit } : null;
+      })
+      .filter((x): x is { plKey: PlaylistKey; rating: NonNullable<typeof ratingObj> } => x !== null);
+
     const nameEl = (
       <span
         className={`truncate font-semibold text-slate-100 whitespace-nowrap drop-shadow-sm ${
-          isSolo ? 'max-w-[156px] text-[14px]' : 'max-w-[124px] text-[11px]'
+          isSolo
+            ? 'max-w-[180px] text-[16px]'
+            : isDuo
+              ? 'max-w-[155px] text-[13.5px]'
+              : 'max-w-[136px] text-[12px]'
         }`}
       >
         {p.lookupName}
@@ -101,7 +136,11 @@ export function HudWings({
       <span
         title={plat.label}
         className={`rounded font-bold tracking-wider border leading-none shrink-0 ${
-          isSolo ? 'px-1.5 py-[2px] text-[9.5px]' : 'px-1 py-[1px] text-[8px]'
+          isSolo
+            ? 'px-1.5 py-[2px] text-[10px]'
+            : isDuo
+              ? 'px-1 py-[1.5px] text-[9px]'
+              : 'px-1 py-[1px] text-[8.5px]'
         } ${plat.cls}`}
       >
         {plat.code}
@@ -111,7 +150,11 @@ export function HudWings({
       settings.showDivision && ratingObj ? (
         <span
           className={`font-semibold rounded border whitespace-nowrap shrink-0 leading-tight ${
-            isSolo ? 'text-[11px] px-2 py-0.5' : 'text-[9.5px] px-1.5 py-px'
+            isSolo
+              ? 'text-[12px] px-2 py-0.5'
+              : isDuo
+                ? 'text-[11px] px-1.5 py-[2px]'
+                : 'text-[10px] px-1.5 py-px'
           } ${tierColorClass(ratingObj.tierName)}`}
         >
           {ratingObj.tierName}
@@ -121,7 +164,11 @@ export function HudWings({
     const mmrEl = (
       <span
         className={`font-mono-num font-bold whitespace-nowrap shrink-0 ${
-          isSolo ? 'text-[17px] min-w-[44px]' : 'text-[13px] min-w-[36px]'
+          isSolo
+            ? 'text-[21px] min-w-[50px]'
+            : isDuo
+              ? 'text-[16px] min-w-[42px]'
+              : 'text-[14px] min-w-[38px]'
         } ${loading ? 'animate-pulse text-slate-400' : ''}`}
         style={loading ? undefined : { color: accentTextColor }}
       >
@@ -149,7 +196,11 @@ export function HudWings({
     const boostNumEl = boostState ? (
       <span
         className={`font-mono-num font-bold whitespace-nowrap shrink-0 tabular-nums ${
-          isSolo ? 'text-[11.5px] min-w-[26px]' : 'text-[9.5px] min-w-[22px]'
+          isSolo
+            ? 'text-[12.5px] min-w-[28px]'
+            : isDuo
+              ? 'text-[11px] min-w-[24px]'
+              : 'text-[10px] min-w-[22px]'
         } ${boostColor}`}
         title={`Live boost: ${boostState.demolished ? 'Demolished' : `${boostPct}`}`}
       >
@@ -160,8 +211,32 @@ export function HudWings({
     return (
       <div
         key={`${align}-${p.primaryId ?? p.lookupName}`}
-        className={`flex flex-col ${isSolo ? 'gap-[4px]' : 'gap-[2px]'}`}
+        className={`relative flex flex-col ${isSolo ? 'gap-[4px]' : isDuo ? 'gap-[3px]' : 'gap-[2px]'}`}
       >
+        {sidePills.length > 0 && (
+          <div
+            className={`absolute top-1/2 -translate-y-1/2 flex items-center gap-1 pointer-events-none z-10 ${
+              align === 'left' ? 'right-full mr-5' : 'left-full ml-5'
+            }`}
+          >
+            {sidePills.map(({ plKey, rating: sr }) => (
+              <span
+                key={plKey}
+                title={`${playlistShort(plKey)}: ${sr.tierName}${sr.divisionName ? ` ${sr.divisionName}` : ''} (${sr.rating})`}
+                className={`inline-flex items-center gap-1 rounded-full border backdrop-blur-sm shadow-md whitespace-nowrap leading-none px-2 py-[3px] bg-[#070b12]/90 ${tierColorClass(
+                  sr.tierName,
+                )} ${isSolo ? 'text-[11.5px]' : isDuo ? 'text-[10px]' : 'text-[9.5px]'}`}
+              >
+                <span className="font-display font-bold uppercase tracking-wider opacity-85">
+                  {playlistShort(plKey)}
+                </span>
+                <span className="font-mono-num font-bold text-white tabular-nums">
+                  {sr.rating}
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
         <div
           className={`flex items-center leading-tight ${isSolo ? 'gap-2' : 'gap-1.5'} ${
             align === 'left' ? 'justify-end text-right' : 'justify-start text-left'
@@ -203,6 +278,7 @@ export function HudWings({
 
   const statsConnected = telemetry?.statsApi?.connected ?? false;
   const hudScale = Math.min(1.3, Math.max(0.5, settings.hudScale ?? 1.0));
+  const recordCardScale = Math.min(1.8, Math.max(0.75, settings.recordCardScale ?? 1.15));
   const hudOffsetX = Math.min(120, Math.max(-120, settings.hudOffsetX ?? 0));
   const hudOffsetY = Math.min(80, Math.max(-40, settings.hudOffsetY ?? 0));
   // Pixel-verified against real Rocket League frames (75%–100% Interface Scale on 16:9):
@@ -224,7 +300,7 @@ export function HudWings({
         <>
           {/* LEFT WING: My Team */}
           <div
-            className="rl-wing-left absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[460px]"
+            className="rl-wing-left absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[540px]"
             style={{
               ...leftStyle.container,
               top: `calc(${topOffsetVw}vw + ${hudOffsetY}px)`,
@@ -238,11 +314,11 @@ export function HudWings({
               <div className={`flex items-center justify-end gap-2 ${isSolo ? 'mb-1' : 'mb-0.5'}`}>
                 <span
                   className={`font-display font-bold uppercase tracking-[0.14em] ${
-                    isSolo ? 'text-[10.5px]' : 'text-[9.5px]'
+                    isSolo ? 'text-[11.5px]' : isDuo ? 'text-[10.5px]' : 'text-[10px]'
                   }`}
                   style={{ color: leftStyle.textColor }}
                 >
-                  {playlistShort(activePlaylist)} MMR
+                  {wingHeaderLabel}
                 </span>
                 {scanning && (
                   <span
@@ -259,7 +335,7 @@ export function HudWings({
 
           {/* RIGHT WING: Opposing Team */}
           <div
-            className="rl-wing-right absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[460px]"
+            className="rl-wing-right absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[540px]"
             style={{
               ...rightStyle.container,
               top: `calc(${topOffsetVw}vw + ${hudOffsetY}px)`,
@@ -273,11 +349,11 @@ export function HudWings({
               <div className={`flex items-center justify-start gap-2 ${isSolo ? 'mb-1' : 'mb-0.5'}`}>
                 <span
                   className={`font-display font-bold uppercase tracking-[0.14em] ${
-                    isSolo ? 'text-[10.5px]' : 'text-[9.5px]'
+                    isSolo ? 'text-[11.5px]' : isDuo ? 'text-[10.5px]' : 'text-[10px]'
                   }`}
                   style={{ color: rightStyle.textColor }}
                 >
-                  {playlistShort(activePlaylist)} MMR
+                  {wingHeaderLabel}
                 </span>
               </div>
               <div className="flex flex-col gap-[3px]">
@@ -295,7 +371,7 @@ export function HudWings({
         }`}
         style={{
           top: `${Math.max(4, Math.round(7 * hudScale))}px`,
-          transform: `scale(${hudScale})`,
+          transform: `scale(${+(hudScale * recordCardScale).toFixed(3)})`,
           transformOrigin: 'top right',
         }}
       >
@@ -311,12 +387,12 @@ export function HudWings({
               }`}
               title={statsConnected ? 'Rocket League Stats API Connected' : 'Visual Fallback Standby'}
             />
-            <span className="font-display text-[9.5px] font-bold uppercase tracking-[0.14em] text-slate-200">
+            <span className="font-display text-[10.5px] font-bold uppercase tracking-[0.14em] text-slate-200">
               {displayRecordLabel}
             </span>
             {displayRecord.streak > 0 && (
               <span
-                className="inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[9.5px] font-mono-num font-bold bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 leading-none"
+                className="inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[10px] font-mono-num font-bold bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 leading-none"
                 title={`Current win streak: ${displayRecord.streak}`}
               >
                 <Flame className="w-2.5 h-2.5 text-amber-300" />
@@ -325,7 +401,7 @@ export function HudWings({
             )}
             {displayRecord.streak < 0 && (
               <span
-                className="inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[9.5px] font-mono-num font-bold bg-rose-500/20 border border-rose-400/40 text-rose-200 leading-none"
+                className="inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[10px] font-mono-num font-bold bg-rose-500/20 border border-rose-400/40 text-rose-200 leading-none"
                 title={`Current loss streak: ${Math.abs(displayRecord.streak)}`}
               >
                 L{Math.abs(displayRecord.streak)}
@@ -333,19 +409,19 @@ export function HudWings({
             )}
           </div>
           <div className="flex items-baseline justify-end gap-2 mt-0.5">
-            <span className="font-mono-num text-[15px] font-bold leading-none">
+            <span className="font-mono-num text-[17px] font-bold leading-none">
               <span className="text-emerald-300">{displayRecord.wins}W</span>
               <span className="text-slate-500 mx-1">-</span>
               <span className="text-rose-300">{displayRecord.losses}L</span>
             </span>
             {activeWinPct != null && (
-              <span className="font-mono-num text-[10.5px] text-slate-300 font-semibold">
+              <span className="font-mono-num text-[11.5px] text-slate-300 font-semibold">
                 {activeWinPct}%
               </span>
             )}
             {(displayRecord.mmrDelta ?? 0) !== 0 && (
               <span
-                className={`font-mono-num text-[10.5px] font-bold leading-none ${
+                className={`font-mono-num text-[11.5px] font-bold leading-none ${
                   (displayRecord.mmrDelta ?? 0) > 0 ? 'text-emerald-300' : 'text-rose-300'
                 }`}
                 title={showModeRecord ? 'Session MMR change for active mode' : 'Total session MMR change'}
