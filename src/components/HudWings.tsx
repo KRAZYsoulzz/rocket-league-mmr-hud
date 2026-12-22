@@ -208,35 +208,49 @@ export function HudWings({
       </span>
     ) : null;
 
+    const sidePillsEl =
+      sidePills.length > 0 ? (
+        <div
+          className={`flex items-center shrink-0 ${
+            isSolo ? 'gap-2' : isDuo ? 'gap-1.5' : 'gap-1'
+          } ${
+            align === 'left'
+              ? 'pr-2 mr-0.5 border-r border-white/15'
+              : 'pl-2 ml-0.5 border-l border-white/15'
+          }`}
+        >
+          {sidePills.map(({ plKey, rating: sr }) => (
+            <span
+              key={plKey}
+              title={`${playlistShort(plKey)}: ${sr.tierName}${sr.divisionName ? ` ${sr.divisionName}` : ''} (${sr.rating})`}
+              className={`inline-flex items-baseline gap-1 px-1.5 py-[2px] rounded-[5px] border bg-black/35 whitespace-nowrap leading-none ${tierColorClass(
+                sr.tierName,
+              )}`}
+            >
+              <span
+                className={`font-display font-bold uppercase tracking-[0.08em] opacity-85 ${
+                  isSolo ? 'text-[10px]' : isDuo ? 'text-[9px]' : 'text-[8.5px]'
+                }`}
+              >
+                {playlistShort(plKey)}
+              </span>
+              <span
+                className={`font-mono-num font-bold text-white tabular-nums ${
+                  isSolo ? 'text-[13px]' : isDuo ? 'text-[11.5px]' : 'text-[10.5px]'
+                }`}
+              >
+                {sr.rating}
+              </span>
+            </span>
+          ))}
+        </div>
+      ) : null;
+
     return (
       <div
         key={`${align}-${p.primaryId ?? p.lookupName}`}
-        className={`relative flex flex-col ${isSolo ? 'gap-[4px]' : isDuo ? 'gap-[3px]' : 'gap-[2px]'}`}
+        className={`flex flex-col ${isSolo ? 'gap-[4px]' : isDuo ? 'gap-[3px]' : 'gap-[2px]'}`}
       >
-        {sidePills.length > 0 && (
-          <div
-            className={`absolute top-1/2 -translate-y-1/2 flex items-center gap-1 pointer-events-none z-10 ${
-              align === 'left' ? 'right-full mr-5' : 'left-full ml-5'
-            }`}
-          >
-            {sidePills.map(({ plKey, rating: sr }) => (
-              <span
-                key={plKey}
-                title={`${playlistShort(plKey)}: ${sr.tierName}${sr.divisionName ? ` ${sr.divisionName}` : ''} (${sr.rating})`}
-                className={`inline-flex items-center gap-1 rounded-full border backdrop-blur-sm shadow-md whitespace-nowrap leading-none px-2 py-[3px] bg-[#070b12]/90 ${tierColorClass(
-                  sr.tierName,
-                )} ${isSolo ? 'text-[11.5px]' : isDuo ? 'text-[10px]' : 'text-[9.5px]'}`}
-              >
-                <span className="font-display font-bold uppercase tracking-wider opacity-85">
-                  {playlistShort(plKey)}
-                </span>
-                <span className="font-mono-num font-bold text-white tabular-nums">
-                  {sr.rating}
-                </span>
-              </span>
-            ))}
-          </div>
-        )}
         <div
           className={`flex items-center leading-tight ${isSolo ? 'gap-2' : 'gap-1.5'} ${
             align === 'left' ? 'justify-end text-right' : 'justify-start text-left'
@@ -244,6 +258,7 @@ export function HudWings({
         >
           {align === 'left' ? (
             <>
+              {sidePillsEl}
               {boostNumEl}
               {platEl}
               {nameEl}
@@ -257,6 +272,7 @@ export function HudWings({
               {nameEl}
               {platEl}
               {boostNumEl}
+              {sidePillsEl}
             </>
           )}
         </div>
@@ -300,7 +316,7 @@ export function HudWings({
         <>
           {/* LEFT WING: My Team */}
           <div
-            className="rl-wing-left absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[540px]"
+            className="rl-wing-left absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[660px]"
             style={{
               ...leftStyle.container,
               top: `calc(${topOffsetVw}vw + ${hudOffsetY}px)`,
@@ -335,7 +351,7 @@ export function HudWings({
 
           {/* RIGHT WING: Opposing Team */}
           <div
-            className="rl-wing-right absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[540px]"
+            className="rl-wing-right absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[660px]"
             style={{
               ...rightStyle.container,
               top: `calc(${topOffsetVw}vw + ${hudOffsetY}px)`,
