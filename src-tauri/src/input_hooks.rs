@@ -79,6 +79,10 @@ pub fn set_hotkeys_paused(paused: bool) {
     HOOK_PAUSED.store(paused, Ordering::Relaxed);
 }
 
+pub fn is_hotkeys_paused() -> bool {
+    HOOK_PAUSED.load(Ordering::Relaxed)
+}
+
 enum HookEvent {
     Hotkey(&'static str),
     TabScoreboard,

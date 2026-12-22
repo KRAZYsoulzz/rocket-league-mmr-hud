@@ -223,10 +223,17 @@ export default function App() {
   ]);
 
   useEffect(() => {
+    const deckKey = (settings.hotkeys?.toggleDeck ?? 'F10').toUpperCase();
     const onKey = (e: KeyboardEvent) => {
-      if (!inDesktop && e.key === 'F10') {
+      if (e.defaultPrevented) return;
+      const pressed = (e.code === 'Backquote' ? '`' : e.code).toUpperCase();
+      if (pressed === deckKey || e.key.toUpperCase() === deckKey) {
         e.preventDefault();
-        setMode((prev) => (prev === 'hud' ? 'deck' : 'hud'));
+        setMode((prev) => {
+          const next = prev === 'hud' ? 'deck' : 'hud';
+          if (inDesktop) void bridge.setMode(next);
+          return next;
+        });
       } else if (e.key === 'Escape' && mode === 'deck') {
         e.preventDefault();
         setMode('hud');
@@ -235,7 +242,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [inDesktop, mode]);
+  }, [inDesktop, mode, settings.hotkeys?.toggleDeck]);
 
   const updateSettings = (patch: Partial<AppSettings>) => {
     setSettings((prev) => {

@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use storage::{append_diag_log, read_json_file, state_file, write_json_atomic};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 use watcher::{ScoreboardSnapshot, SystemTelemetryStatus, WatcherController};
@@ -656,9 +657,78 @@ pub(crate) fn trigger_hotkey(app: &AppHandle, key: &str) {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+fn key_name_to_code(name: &str) -> Option<Code> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "F1" => Some(Code::F1),
+        "F2" => Some(Code::F2),
+        "F3" => Some(Code::F3),
+        "F4" => Some(Code::F4),
+        "F5" => Some(Code::F5),
+        "F6" => Some(Code::F6),
+        "F7" => Some(Code::F7),
+        "F8" => Some(Code::F8),
+        "F9" => Some(Code::F9),
+        "F10" => Some(Code::F10),
+        "F11" => Some(Code::F11),
+        "F12" => Some(Code::F12),
+        "INSERT" => Some(Code::Insert),
+        "DELETE" => Some(Code::Delete),
+        "HOME" => Some(Code::Home),
+        "END" => Some(Code::End),
+        "PAGEUP" | "PGUP" => Some(Code::PageUp),
+        "PAGEDOWN" | "PGDN" => Some(Code::PageDown),
+        "PAUSE" => Some(Code::Pause),
+        "BACKQUOTE" | "`" | "~" => Some(Code::Backquote),
+        "NUMPAD0" => Some(Code::Numpad0),
+        "NUMPAD1" => Some(Code::Numpad1),
+        "NUMPAD2" => Some(Code::Numpad2),
+        "NUMPAD3" => Some(Code::Numpad3),
+        "NUMPAD4" => Some(Code::Numpad4),
+        "NUMPAD5" => Some(Code::Numpad5),
+        "NUMPAD6" => Some(Code::Numpad6),
+        "NUMPAD7" => Some(Code::Numpad7),
+        "NUMPAD8" => Some(Code::Numpad8),
+        "NUMPAD9" => Some(Code::Numpad9),
+        "NUMPADMULTIPLY" => Some(Code::NumpadMultiply),
+        "NUMPADADD" => Some(Code::NumpadAdd),
+        "NUMPADSUBTRACT" => Some(Code::NumpadSubtract),
+        "NUMPADDECIMAL" => Some(Code::NumpadDecimal),
+        "NUMPADDIVIDE" => Some(Code::NumpadDivide),
+        _ => None,
+    }
+}
+
+static GS_LOCK_SC: Mutex<Option<Shortcut>> = Mutex::new(None);
+static GS_REALIGN_SC: Mutex<Option<Shortcut>> = Mutex::new(None);
+static GS_DECK_SC: Mutex<Option<Shortcut>> = Mutex::new(None);
+
+fn apply_global_shortcuts(app: &AppHandle, lock: &str, realign: &str, deck: &str) {
+    let gs = app.global_shortcut();
+    let _ = gs.unregister_all();
+    let lock_sc = key_name_to_code(lock).map(|c| Shortcut::new(None, c));
+    let realign_sc = key_name_to_code(realign).map(|c| Shortcut::new(None, c));
+    let deck_sc = key_name_to_code(deck).map(|c| Shortcut::new(None, c));
+    *GS_LOCK_SC.lock().unwrap_or_else(|e| e.into_inner()) = lock_sc;
+    *GS_REALIGN_SC.lock().unwrap_or_else(|e| e.into_inner()) = realign_sc;
+    *GS_DECK_SC.lock().unwrap_or_else(|e| e.into_inner()) = deck_sc;
+    for (label, sc_opt) in [(lock, lock_sc), (realign, realign_sc), (deck, deck_sc)] {
+        if let Some(sc) = sc_opt {
+            if let Err(err) = gs.register(sc) {
+                append_diag_log(
+                    "warn",
+                    "hotkey",
+                    &format!("OS global_shortcut.register({label}) failed; hook backup active: {err}"),
+                    None,
+                );
+            }
+        }
+    }
+}
+
 #[tauri::command]
-fn rl_set_hotkeys(toggle_lock: String, realign: String, toggle_deck: String) -> bool {
+fn rl_set_hotkeys(app: AppHandle, toggle_lock: String, realign: String, toggle_deck: String) -> bool {
     input_hooks::set_hotkeys(&toggle_lock, &realign, &toggle_deck);
+    apply_global_shortcuts(&app, &toggle_lock, &realign, &toggle_deck);
     true
 }
 
@@ -678,6 +748,25 @@ pub fn run() {
                 let _ = win.show();
             }
         }))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state != ShortcutState::Pressed || input_hooks::is_hotkeys_paused() {
+                        return;
+                    }
+                    let lock_sc = *GS_LOCK_SC.lock().unwrap_or_else(|e| e.into_inner());
+                    let realign_sc = *GS_REALIGN_SC.lock().unwrap_or_else(|e| e.into_inner());
+                    let deck_sc = *GS_DECK_SC.lock().unwrap_or_else(|e| e.into_inner());
+                    if lock_sc.as_ref() == Some(shortcut) {
+                        trigger_hotkey(app, "F8");
+                    } else if realign_sc.as_ref() == Some(shortcut) {
+                        trigger_hotkey(app, "F9");
+                    } else if deck_sc.as_ref() == Some(shortcut) {
+                        trigger_hotkey(app, "F10");
+                    }
+                })
+                .build(),
+        )
         .manage(AppState {
             win_mgr: Mutex::new(WindowManagerState {
                 click_through: true,
@@ -738,6 +827,19 @@ pub fn run() {
                     _ => {}
                 });
             }
+
+            let (init_lock, init_realign, init_deck) = read_json_file(&state_file())
+                .and_then(|s| s.get("hotkeys").cloned())
+                .map(|hk| {
+                    (
+                        hk.get("toggleLock").and_then(|v| v.as_str()).unwrap_or("F8").to_string(),
+                        hk.get("realign").and_then(|v| v.as_str()).unwrap_or("F9").to_string(),
+                        hk.get("toggleDeck").and_then(|v| v.as_str()).unwrap_or("F10").to_string(),
+                    )
+                })
+                .unwrap_or_else(|| ("F8".to_string(), "F9".to_string(), "F10".to_string()));
+            input_hooks::set_hotkeys(&init_lock, &init_realign, &init_deck);
+            apply_global_shortcuts(&handle, &init_lock, &init_realign, &init_deck);
 
             // Start passive Tab + customizable hotkey hooks and zero-button StatsAPI + Visual fallback watcher
             input_hooks::start_input_hooks(handle.clone());
