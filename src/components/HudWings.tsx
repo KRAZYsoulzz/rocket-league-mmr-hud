@@ -106,18 +106,15 @@ export function HudWings({
     ? `${playlistShort(primaryDisplayPlaylist)} MMR`
     : `${playlistShort(activePlaylist)} MMR`;
 
-  const renderRow = (p: PlayerLiveEntry, align: 'left' | 'right', accentTextColor: string) => {
+  const renderRow = (
+    p: PlayerLiveEntry,
+    align: 'left' | 'right',
+    accentTextColor: string,
+  ) => {
     const ratingObj = getRatingForPlaylist(p.mmr?.playlists, primaryDisplayPlaylist);
     const loading = p.mmr == null;
     const plat = platformBadge(p.platform ?? p.mmr?.platform);
     const ratingText = ratingObj ? String(ratingObj.rating) : loading ? '...' : '\u2014';
-
-    const sidePills = sidePillPlaylists
-      .map((plKey) => {
-        const hit = p.mmr?.playlists?.find((pl) => pl.key === plKey);
-        return hit ? { plKey, rating: hit } : null;
-      })
-      .filter((x): x is { plKey: PlaylistKey; rating: NonNullable<typeof ratingObj> } => x !== null);
 
     const nameEl = (
       <span
@@ -208,44 +205,6 @@ export function HudWings({
       </span>
     ) : null;
 
-    const sidePillsEl =
-      sidePills.length > 0 ? (
-        <div
-          className={`flex items-center shrink-0 ${
-            isSolo ? 'gap-2' : isDuo ? 'gap-1.5' : 'gap-1'
-          } ${
-            align === 'left'
-              ? 'pr-2 mr-0.5 border-r border-white/15'
-              : 'pl-2 ml-0.5 border-l border-white/15'
-          }`}
-        >
-          {sidePills.map(({ plKey, rating: sr }) => (
-            <span
-              key={plKey}
-              title={`${playlistShort(plKey)}: ${sr.tierName}${sr.divisionName ? ` ${sr.divisionName}` : ''} (${sr.rating})`}
-              className={`inline-flex items-baseline gap-1 px-1.5 py-[2px] rounded-[5px] border bg-black/35 whitespace-nowrap leading-none ${tierColorClass(
-                sr.tierName,
-              )}`}
-            >
-              <span
-                className={`font-display font-bold uppercase tracking-[0.08em] opacity-85 ${
-                  isSolo ? 'text-[10px]' : isDuo ? 'text-[9px]' : 'text-[8.5px]'
-                }`}
-              >
-                {playlistShort(plKey)}
-              </span>
-              <span
-                className={`font-mono-num font-bold text-white tabular-nums ${
-                  isSolo ? 'text-[13px]' : isDuo ? 'text-[11.5px]' : 'text-[10.5px]'
-                }`}
-              >
-                {sr.rating}
-              </span>
-            </span>
-          ))}
-        </div>
-      ) : null;
-
     return (
       <div
         key={`${align}-${p.primaryId ?? p.lookupName}`}
@@ -258,7 +217,6 @@ export function HudWings({
         >
           {align === 'left' ? (
             <>
-              {sidePillsEl}
               {boostNumEl}
               {platEl}
               {nameEl}
@@ -272,7 +230,6 @@ export function HudWings({
               {nameEl}
               {platEl}
               {boostNumEl}
-              {sidePillsEl}
             </>
           )}
         </div>
@@ -291,6 +248,90 @@ export function HudWings({
       </div>
     );
   };
+
+  const hasSideExt = sidePillPlaylists.length > 0;
+  const renderSideExtension = (
+    players: PlayerLiveEntry[],
+    side: 'left' | 'right',
+    styleObj: ReturnType<typeof buildWingSurfaceStyle>,
+  ) => (
+    <div
+      className={`shrink-0 flex flex-col justify-center self-center py-1 ${
+        side === 'left'
+          ? 'pl-3 pr-2.5 rounded-l-[10px]'
+          : 'pl-2.5 pr-3 rounded-r-[10px]'
+      }`}
+      style={{
+        backgroundImage: `linear-gradient(${side === 'left' ? '90deg' : '270deg'}, rgba(10, 15, 26, 0.94) 0%, rgba(6, 10, 18, 0.94) 100%)`,
+        boxShadow: `inset 0 1px 0 ${styleObj.badgeBorder}, 0 8px 24px rgba(0, 0, 0, 0.52)`,
+        ...(side === 'left'
+          ? { borderLeft: `3px solid ${styleObj.railColor}` }
+          : { borderRight: `3px solid ${styleObj.railColor}` }),
+      }}
+    >
+      <div
+        className={`flex flex-col ${
+          side === 'left' ? 'border-r border-white/10 pr-2.5' : 'border-l border-white/10 pl-2.5'
+        }`}
+        style={{ transform: `skewX(${side === 'left' ? '-6.5deg' : '6.5deg'})` }}
+      >
+        <div
+          className={`flex items-center ${
+            side === 'left' ? 'justify-end' : 'justify-start'
+          } ${isSolo ? 'gap-2.5 mb-0.5' : 'gap-2 mb-0.5'}`}
+        >
+          {sidePillPlaylists.map((plKey) => (
+            <span
+              key={plKey}
+              className={`font-display font-bold uppercase tracking-[0.12em] text-center ${
+                isSolo
+                  ? 'text-[10.5px] min-w-[44px]'
+                  : isDuo
+                    ? 'text-[9.5px] min-w-[38px]'
+                    : 'text-[9px] min-w-[34px]'
+              }`}
+              style={{ color: styleObj.textColor }}
+            >
+              {playlistShort(plKey)}
+            </span>
+          ))}
+        </div>
+        <div className="flex flex-col gap-[3px]">
+          {players.map((p) => (
+            <div
+              key={`${side}-ext-${p.primaryId ?? p.lookupName}`}
+              className={`flex items-center leading-tight ${
+                side === 'left' ? 'justify-end' : 'justify-start'
+              } ${isSolo ? 'gap-2.5' : 'gap-2'}`}
+            >
+              {sidePillPlaylists.map((plKey) => {
+                const hit = p.mmr?.playlists?.find((pl) => pl.key === plKey);
+                return (
+                  <span
+                    key={plKey}
+                    title={
+                      hit
+                        ? `${playlistShort(plKey)}: ${hit.tierName}${hit.divisionName ? ` ${hit.divisionName}` : ''} (${hit.rating})`
+                        : `${playlistShort(plKey)}: Unranked`
+                    }
+                    className={`font-mono-num font-bold tabular-nums text-center whitespace-nowrap ${
+                      isSolo
+                        ? 'text-[16px] min-w-[44px]'
+                        : isDuo
+                          ? 'text-[13.5px] min-w-[38px]'
+                          : 'text-[12px] min-w-[34px]'
+                    } ${hit ? 'text-slate-100' : 'text-slate-500'}`}
+                  >
+                    {hit ? hit.rating : '\u2014'}
+                  </span>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
 
   const statsConnected = telemetry?.statsApi?.connected ?? false;
   const hudScale = Math.min(1.3, Math.max(0.5, settings.hudScale ?? 1.0));
@@ -316,66 +357,94 @@ export function HudWings({
         <>
           {/* LEFT WING: My Team */}
           <div
-            className="rl-wing-left absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[660px]"
+            className="absolute pointer-events-none flex items-center"
             style={{
-              ...leftStyle.container,
               top: `calc(${topOffsetVw}vw + ${hudOffsetY}px)`,
-              minHeight: '4.40vw',
               right: `calc(50% + ${halfGapVw}vw + ${hudOffsetX}px)`,
               transform: `scale(${hudScale}) skewX(6.5deg)`,
               transformOrigin: 'top right',
             }}
           >
-            <div style={{ transform: 'skewX(-6.5deg)' }}>
-              <div className={`flex items-center justify-end gap-2 ${isSolo ? 'mb-1' : 'mb-0.5'}`}>
-                <span
-                  className={`font-display font-bold uppercase tracking-[0.14em] ${
-                    isSolo ? 'text-[11.5px]' : isDuo ? 'text-[10.5px]' : 'text-[10px]'
-                  }`}
-                  style={{ color: leftStyle.textColor }}
-                >
-                  {wingHeaderLabel}
-                </span>
-                {scanning && (
+            {hasSideExt && renderSideExtension(leftPlayers, 'left', leftStyle)}
+            <div
+              className="rl-wing-left flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[540px]"
+              style={{
+                ...leftStyle.container,
+                minHeight: '4.40vw',
+                ...(hasSideExt
+                  ? {
+                      borderLeft: 'none',
+                      borderTopLeftRadius: 0,
+                      borderBottomLeftRadius: 0,
+                    }
+                  : {}),
+              }}
+            >
+              <div style={{ transform: 'skewX(-6.5deg)' }}>
+                <div className={`flex items-center justify-end gap-2 ${isSolo ? 'mb-1' : 'mb-0.5'}`}>
                   <span
-                    className="w-1.5 h-1.5 rounded-full animate-ping"
-                    style={{ backgroundColor: leftStyle.railColor }}
-                  />
-                )}
-              </div>
-              <div className="flex flex-col gap-[3px]">
-                {leftPlayers.map((p) => renderRow(p, 'left', leftStyle.textColor))}
+                    className={`font-display font-bold uppercase tracking-[0.14em] ${
+                      isSolo ? 'text-[11.5px]' : isDuo ? 'text-[10.5px]' : 'text-[10px]'
+                    }`}
+                    style={{ color: leftStyle.textColor }}
+                  >
+                    {wingHeaderLabel}
+                  </span>
+                  {scanning && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full animate-ping"
+                      style={{ backgroundColor: leftStyle.railColor }}
+                    />
+                  )}
+                </div>
+                <div className="flex flex-col gap-[3px]">
+                  {leftPlayers.map((p) => renderRow(p, 'left', leftStyle.textColor))}
+                </div>
               </div>
             </div>
           </div>
 
           {/* RIGHT WING: Opposing Team */}
           <div
-            className="rl-wing-right absolute pointer-events-none flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[660px]"
+            className="absolute pointer-events-none flex items-center"
             style={{
-              ...rightStyle.container,
               top: `calc(${topOffsetVw}vw + ${hudOffsetY}px)`,
-              minHeight: '4.40vw',
               left: `calc(50% + ${halfGapVw}vw + ${hudOffsetX}px)`,
               transform: `scale(${hudScale}) skewX(-6.5deg)`,
               transformOrigin: 'top left',
             }}
           >
-            <div style={{ transform: 'skewX(6.5deg)' }}>
-              <div className={`flex items-center justify-start gap-2 ${isSolo ? 'mb-1' : 'mb-0.5'}`}>
-                <span
-                  className={`font-display font-bold uppercase tracking-[0.14em] ${
-                    isSolo ? 'text-[11.5px]' : isDuo ? 'text-[10.5px]' : 'text-[10px]'
-                  }`}
-                  style={{ color: rightStyle.textColor }}
-                >
-                  {wingHeaderLabel}
-                </span>
-              </div>
-              <div className="flex flex-col gap-[3px]">
-                {rightPlayers.map((p) => renderRow(p, 'right', rightStyle.textColor))}
+            <div
+              className="rl-wing-right flex flex-col justify-center pl-4 pr-4 py-1.5 min-w-[260px] max-w-[540px]"
+              style={{
+                ...rightStyle.container,
+                minHeight: '4.40vw',
+                ...(hasSideExt
+                  ? {
+                      borderRight: 'none',
+                      borderTopRightRadius: 0,
+                      borderBottomRightRadius: 0,
+                    }
+                  : {}),
+              }}
+            >
+              <div style={{ transform: 'skewX(6.5deg)' }}>
+                <div className={`flex items-center justify-start gap-2 ${isSolo ? 'mb-1' : 'mb-0.5'}`}>
+                  <span
+                    className={`font-display font-bold uppercase tracking-[0.14em] ${
+                      isSolo ? 'text-[11.5px]' : isDuo ? 'text-[10.5px]' : 'text-[10px]'
+                    }`}
+                    style={{ color: rightStyle.textColor }}
+                  >
+                    {wingHeaderLabel}
+                  </span>
+                </div>
+                <div className="flex flex-col gap-[3px]">
+                  {rightPlayers.map((p) => renderRow(p, 'right', rightStyle.textColor))}
+                </div>
               </div>
             </div>
+            {hasSideExt && renderSideExtension(rightPlayers, 'right', rightStyle)}
           </div>
         </>
       )}
