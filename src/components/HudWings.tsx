@@ -392,16 +392,16 @@ export function HudWings({
             </span>
             {displayRecord.streak > 0 && (
               <span
-                className="inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[10px] font-mono-num font-bold bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 leading-none"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11.5px] font-mono-num font-extrabold bg-emerald-500/30 border border-emerald-300/70 text-emerald-100 shadow-[0_0_8px_rgba(16,185,129,0.35)] leading-none"
                 title={`Current win streak: ${displayRecord.streak}`}
               >
-                <Flame className="w-2.5 h-2.5 text-amber-300" />
+                <Flame className="w-3 h-3 text-amber-300 shrink-0" />
                 W{displayRecord.streak}
               </span>
             )}
             {displayRecord.streak < 0 && (
               <span
-                className="inline-flex items-center gap-0.5 px-1.5 py-px rounded text-[10px] font-mono-num font-bold bg-rose-500/20 border border-rose-400/40 text-rose-200 leading-none"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11.5px] font-mono-num font-extrabold bg-rose-500/30 border border-rose-300/70 text-rose-100 shadow-[0_0_8px_rgba(244,63,94,0.35)] leading-none"
                 title={`Current loss streak: ${Math.abs(displayRecord.streak)}`}
               >
                 L{Math.abs(displayRecord.streak)}

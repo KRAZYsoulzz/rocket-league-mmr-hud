@@ -1,6 +1,6 @@
 [package]
 name = "rocket-league-mmr-hud"
-version = "0.1.15"
+version = "0.1.16"
 description = "Visual-only always-on-top Rocket League MMR overlay with PaddleOCR scoreboard scanning and auto playlist detection"
 authors = ["KRAZYsoulzz"]
 edition = "2021"
