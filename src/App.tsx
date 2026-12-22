@@ -32,6 +32,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   showBoost: true,
   extraModeCompDisplay: 'alongside',
   extraModeCompPlaylists: ['ranked_2v2'],
+  hotkeys: { toggleDeck: 'F10', toggleLock: 'F8', realign: 'F9' },
   playlistOverride: 'auto',
 };
 
@@ -251,6 +252,13 @@ export default function App() {
       }
       if ('opacity' in patch) {
         void bridge.setOpacity(next.opacity);
+      }
+      if ('hotkeys' in patch && next.hotkeys) {
+        void bridge.setHotkeys(
+          next.hotkeys.toggleLock,
+          next.hotkeys.realign,
+          next.hotkeys.toggleDeck,
+        );
       }
       return next;
     });

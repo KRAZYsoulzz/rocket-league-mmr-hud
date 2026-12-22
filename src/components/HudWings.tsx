@@ -377,7 +377,7 @@ export function HudWings({
       >
         <button
           onClick={() => onOpenDeck('record')}
-          title="Open Full Breakdown & Session Record (F10)"
+          title={`Open Full Breakdown & Session Record (${settings.hotkeys?.toggleDeck ?? 'F10'})`}
           className="rl-record-card border-r-[3px] border-amber-400 px-3.5 py-1.5 text-right hover:brightness-110 transition"
         >
           <div className="flex items-center justify-end gap-1.5">

@@ -53,6 +53,10 @@ export const bridge = {
   setApiKey: (apiKey: string | null) => invokeSafe<{ ok: boolean }>('rl_set_api_key', { apiKey }),
   setMmrServer: (baseUrl: string | null) =>
     invokeSafe<{ ok: boolean }>('rl_set_mmr_server', { baseUrl }),
+  setHotkeys: (toggleLock: string, realign: string, toggleDeck: string) =>
+    invokeSafe<boolean>('rl_set_hotkeys', { toggleLock, realign, toggleDeck }),
+  setHotkeysPaused: (paused: boolean) =>
+    invokeSafe<boolean>('rl_set_hotkeys_paused', { paused }),
   lookupPlayer: (name: string, platform?: string, apiKey?: string, forceRefresh = false) =>
     invokeSafe<PlayerMmrRecord>('rl_lookup_player', {
       name,

@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use storage::{append_diag_log, read_json_file, state_file, write_json_atomic};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
-use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 use watcher::{ScoreboardSnapshot, SystemTelemetryStatus, WatcherController};
@@ -657,6 +656,18 @@ pub(crate) fn trigger_hotkey(app: &AppHandle, key: &str) {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[tauri::command]
+fn rl_set_hotkeys(toggle_lock: String, realign: String, toggle_deck: String) -> bool {
+    input_hooks::set_hotkeys(&toggle_lock, &realign, &toggle_deck);
+    true
+}
+
+#[tauri::command]
+fn rl_set_hotkeys_paused(paused: bool) -> bool {
+    input_hooks::set_hotkeys_paused(paused);
+    true
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -667,25 +678,6 @@ pub fn run() {
                 let _ = win.show();
             }
         }))
-        .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|app, shortcut, event| {
-                    if event.state != ShortcutState::Pressed {
-                        return;
-                    }
-                    let f8 = Shortcut::new(None, Code::F8);
-                    let f9 = Shortcut::new(None, Code::F9);
-                    let f10 = Shortcut::new(None, Code::F10);
-                    if shortcut == &f8 {
-                        trigger_hotkey(app, "F8");
-                    } else if shortcut == &f9 {
-                        trigger_hotkey(app, "F9");
-                    } else if shortcut == &f10 {
-                        trigger_hotkey(app, "F10");
-                    }
-                })
-                .build(),
-        )
         .manage(AppState {
             win_mgr: Mutex::new(WindowManagerState {
                 click_through: true,
@@ -718,9 +710,15 @@ pub fn run() {
                     initial_monitor = idx as i32;
                 }
                 // If user already has a saved HUD scale from a previous session, keep it rock-solid
-                // instead of auto-overwriting it mid-session (user can press F9 anytime to realign)
+                // instead of auto-overwriting it mid-session (user can press their realign hotkey anytime)
                 if saved.get("hudScale").and_then(|v| v.as_f64()).is_some() {
                     st_handle.watcher.mark_hud_scale_calibrated();
+                }
+                if let Some(hk) = saved.get("hotkeys") {
+                    let lock = hk.get("toggleLock").and_then(|v| v.as_str()).unwrap_or("F8");
+                    let realign = hk.get("realign").and_then(|v| v.as_str()).unwrap_or("F9");
+                    let deck = hk.get("toggleDeck").and_then(|v| v.as_str()).unwrap_or("F10");
+                    input_hooks::set_hotkeys(lock, realign, deck);
                 }
             }
 
@@ -741,28 +739,12 @@ pub fn run() {
                 });
             }
 
-            // Start passive Tab + hotkey hooks and zero-button StatsAPI + Visual fallback watcher
+            // Start passive Tab + customizable hotkey hooks and zero-button StatsAPI + Visual fallback watcher
             input_hooks::start_input_hooks(handle.clone());
             handle
                 .state::<AppState>()
                 .watcher
                 .start(handle.clone(), initial_monitor);
-
-            let gs = app.global_shortcut();
-            for (label, sc) in [
-                ("F8", Shortcut::new(None, Code::F8)),
-                ("F9", Shortcut::new(None, Code::F9)),
-                ("F10", Shortcut::new(None, Code::F10)),
-            ] {
-                if let Err(err) = gs.register(sc) {
-                    append_diag_log(
-                        "warn",
-                        "hotkey",
-                        &format!("OS global_shortcut.register({label}) failed; hook backup active: {err}"),
-                        None,
-                    );
-                }
-            }
 
             // Warm up PaddleOCR ONNX fallback engine in background
             let models_dir = resolve_models_dir(&handle);
@@ -822,6 +804,8 @@ pub fn run() {
             rl_trigger_scan,
             rl_set_api_key,
             rl_set_mmr_server,
+            rl_set_hotkeys,
+            rl_set_hotkeys_paused,
             rl_lookup_player,
             rl_clear_cache,
             rl_get_session,

@@ -17,6 +17,68 @@ const VK_F8: u32 = 0x77;
 const VK_F9: u32 = 0x78;
 const VK_F10: u32 = 0x79;
 
+static HK_LOCK_VK: AtomicU32 = AtomicU32::new(VK_F8);
+static HK_REALIGN_VK: AtomicU32 = AtomicU32::new(VK_F9);
+static HK_DECK_VK: AtomicU32 = AtomicU32::new(VK_F10);
+static HOOK_PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub fn key_name_to_vk(name: &str) -> Option<u32> {
+    match name.trim().to_ascii_uppercase().as_str() {
+        "F1" => Some(0x70),
+        "F2" => Some(0x71),
+        "F3" => Some(0x72),
+        "F4" => Some(0x73),
+        "F5" => Some(0x74),
+        "F6" => Some(0x75),
+        "F7" => Some(0x76),
+        "F8" => Some(0x77),
+        "F9" => Some(0x78),
+        "F10" => Some(0x79),
+        "F11" => Some(0x7A),
+        "F12" => Some(0x7B),
+        "INSERT" => Some(0x2D),
+        "DELETE" => Some(0x2E),
+        "HOME" => Some(0x24),
+        "END" => Some(0x23),
+        "PAGEUP" | "PGUP" => Some(0x21),
+        "PAGEDOWN" | "PGDN" => Some(0x22),
+        "PAUSE" => Some(0x13),
+        "BACKQUOTE" | "`" | "~" => Some(0xC0),
+        "NUMPAD0" => Some(0x60),
+        "NUMPAD1" => Some(0x61),
+        "NUMPAD2" => Some(0x62),
+        "NUMPAD3" => Some(0x63),
+        "NUMPAD4" => Some(0x64),
+        "NUMPAD5" => Some(0x65),
+        "NUMPAD6" => Some(0x66),
+        "NUMPAD7" => Some(0x67),
+        "NUMPAD8" => Some(0x68),
+        "NUMPAD9" => Some(0x69),
+        "NUMPADMULTIPLY" => Some(0x6A),
+        "NUMPADADD" => Some(0x6B),
+        "NUMPADSUBTRACT" => Some(0x6D),
+        "NUMPADDECIMAL" => Some(0x6E),
+        "NUMPADDIVIDE" => Some(0x6F),
+        _ => None,
+    }
+}
+
+pub fn set_hotkeys(lock: &str, realign: &str, deck: &str) {
+    if let Some(vk) = key_name_to_vk(lock) {
+        HK_LOCK_VK.store(vk, Ordering::Relaxed);
+    }
+    if let Some(vk) = key_name_to_vk(realign) {
+        HK_REALIGN_VK.store(vk, Ordering::Relaxed);
+    }
+    if let Some(vk) = key_name_to_vk(deck) {
+        HK_DECK_VK.store(vk, Ordering::Relaxed);
+    }
+}
+
+pub fn set_hotkeys_paused(paused: bool) {
+    HOOK_PAUSED.store(paused, Ordering::Relaxed);
+}
+
 enum HookEvent {
     Hotkey(&'static str),
     TabScoreboard,
@@ -73,25 +135,22 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             let info = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
             let vk = info.vkCode;
             if let Some(tx) = HOOK_TX.get() {
-                match vk {
-                    VK_F8 => {
+                if !HOOK_PAUSED.load(Ordering::Relaxed) {
+                    if vk == HK_LOCK_VK.load(Ordering::Relaxed) {
                         let _ = tx.try_send(HookEvent::Hotkey("F8"));
-                    }
-                    VK_F9 => {
+                    } else if vk == HK_REALIGN_VK.load(Ordering::Relaxed) {
                         let _ = tx.try_send(HookEvent::Hotkey("F9"));
-                    }
-                    VK_F10 => {
+                    } else if vk == HK_DECK_VK.load(Ordering::Relaxed) {
                         let _ = tx.try_send(HookEvent::Hotkey("F10"));
                     }
-                    VK_TAB => {
-                        let now = now_ms();
-                        let prev = LAST_TAB_MS.load(Ordering::Relaxed);
-                        if now.saturating_sub(prev) > 350 && is_rl_foreground() {
-                            LAST_TAB_MS.store(now, Ordering::Relaxed);
-                            let _ = tx.try_send(HookEvent::TabScoreboard);
-                        }
+                }
+                if vk == VK_TAB {
+                    let now = now_ms();
+                    let prev = LAST_TAB_MS.load(Ordering::Relaxed);
+                    if now.saturating_sub(prev) > 350 && is_rl_foreground() {
+                        LAST_TAB_MS.store(now, Ordering::Relaxed);
+                        let _ = tx.try_send(HookEvent::TabScoreboard);
                     }
-                    _ => {}
                 }
             }
         }

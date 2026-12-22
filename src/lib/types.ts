@@ -78,6 +78,12 @@ export interface MonitorInfo {
   bounds: { x: number; y: number; width: number; height: number };
 }
 
+export interface HotkeyBindings {
+  toggleDeck: string;
+  toggleLock: string;
+  realign: string;
+}
+
 export interface AppSettings {
   autoScan: boolean;
   /** -1 = Auto (follow Rocket League monitor), >= 0 = explicit monitor index */
@@ -101,6 +107,8 @@ export interface AppSettings {
   extraModeCompDisplay: 'off' | 'alongside' | 'replace';
   /** Which competitive playlists to show alongside or in place of special modes. */
   extraModeCompPlaylists: PlaylistKey[];
+  /** Customizable global hotkeys (defaults: F10 / F8 / F9). */
+  hotkeys?: HotkeyBindings;
   playlistOverride: PlaylistKey | 'auto';
 }
 

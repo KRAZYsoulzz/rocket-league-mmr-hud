@@ -144,6 +144,54 @@ export function BreakdownDeck({
   const [squadRosterFilter, setSquadRosterFilter] = useState<'party' | 'all'>('party');
   const [expandedMatchKey, setExpandedMatchKey] = useState<string | null>(null);
   const [editingRecords, setEditingRecords] = useState(false);
+  const [recordingHotkey, setRecordingHotkey] = useState<'toggleDeck' | 'toggleLock' | 'realign' | null>(null);
+  const [hotkeyError, setHotkeyError] = useState<string | null>(null);
+
+  const hotkeys = settings.hotkeys ?? { toggleDeck: 'F10', toggleLock: 'F8', realign: 'F9' };
+
+  const normalizeHotkeyEvent = (e: KeyboardEvent): string | null => {
+    const code = e.code;
+    if (/^F([1-9]|1[0-2])$/.test(code)) return code;
+    if (['Insert', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'Pause', 'Backquote'].includes(code)) {
+      return code === 'Backquote' ? '`' : code;
+    }
+    if (/^Numpad([0-9]|Multiply|Add|Subtract|Decimal|Divide)$/.test(code)) return code;
+    return null;
+  };
+
+  const startHotkeyCapture = (field: 'toggleDeck' | 'toggleLock' | 'realign') => {
+    setHotkeyError(null);
+    setRecordingHotkey(field);
+    void import('../lib/tauriBridge').then(({ bridge }) => bridge.setHotkeysPaused(true));
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        cleanup();
+        return;
+      }
+      const key = normalizeHotkeyEvent(e);
+      if (!key) {
+        setHotkeyError('Use F1–F12, Home/End/Ins/Del/PgUp/PgDn, Pause, `, or Numpad keys.');
+        return;
+      }
+      const otherKeys = Object.entries(hotkeys)
+        .filter(([k]) => k !== field)
+        .map(([, v]) => v.toUpperCase());
+      if (otherKeys.includes(key.toUpperCase())) {
+        setHotkeyError(`${key} is already bound to another action.`);
+        return;
+      }
+      updateSettings({ hotkeys: { ...hotkeys, [field]: key } });
+      cleanup();
+    };
+    const cleanup = () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      setRecordingHotkey(null);
+      void import('../lib/tauriBridge').then(({ bridge }) => bridge.setHotkeysPaused(false));
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+  };
 
   const totals = totalSessionTotals(session);
   const totalPct = winRatePercent(totals.wins, totals.losses);
@@ -326,7 +374,7 @@ export function BreakdownDeck({
             )}
             <button
               onClick={onToggleClickThrough}
-              title="Toggle Click-Through Lock (F8)"
+              title={`Toggle Click-Through Lock (${hotkeys.toggleLock})`}
               className={`px-2 py-1.5 rounded-md border text-[10.5px] font-semibold inline-flex items-center gap-1 transition ${
                 clickThrough
                   ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
@@ -334,15 +382,15 @@ export function BreakdownDeck({
               }`}
             >
               {clickThrough ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-              F8
+              {hotkeys.toggleLock}
             </button>
             <button
               onClick={onBackToHud}
-              title="Return to In-Game Score Wings (F10)"
+              title={`Return to In-Game Score Wings (${hotkeys.toggleDeck})`}
               className="px-2.5 py-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 text-[10.5px] font-semibold inline-flex items-center gap-1 transition"
             >
               <Minimize2 className="w-3.5 h-3.5" />
-              HUD (F10)
+              HUD ({hotkeys.toggleDeck})
             </button>
             <button
               onClick={onMinimize}
@@ -1588,6 +1636,59 @@ export function BreakdownDeck({
                     </span>
                   </div>
 
+                  {/* Customizable Hotkeys Card */}
+                  <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 flex flex-col gap-1.5 text-[11px]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-200">Hotkeys</span>
+                      {(hotkeys.toggleDeck !== 'F10' ||
+                        hotkeys.toggleLock !== 'F8' ||
+                        hotkeys.realign !== 'F9') && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHotkeyError(null);
+                            updateSettings({
+                              hotkeys: { toggleDeck: 'F10', toggleLock: 'F8', realign: 'F9' },
+                            });
+                          }}
+                          className="text-[9.5px] text-sky-400 hover:underline"
+                        >
+                          Reset Defaults
+                        </button>
+                      )}
+                    </div>
+                    {(
+                      [
+                        { field: 'toggleDeck', label: 'Toggle Full Panel' },
+                        { field: 'toggleLock', label: 'Click-Through Lock' },
+                        { field: 'realign', label: 'Realign HUD / Scan' },
+                      ] as const
+                    ).map(({ field, label }) => {
+                      const active = recordingHotkey === field;
+                      return (
+                        <div key={field} className="flex items-center justify-between gap-2">
+                          <span className="text-slate-300">{label}</span>
+                          <button
+                            type="button"
+                            onClick={() => startHotkeyCapture(field)}
+                            className={`px-2 py-0.5 min-w-[74px] rounded border font-mono-num text-[10.5px] font-bold transition ${
+                              active
+                                ? 'border-amber-400 bg-amber-500/20 text-amber-200 animate-pulse'
+                                : 'border-white/15 bg-black/40 text-sky-200 hover:border-sky-400/50'
+                            }`}
+                          >
+                            {active ? 'Press key...' : hotkeys[field]}
+                          </button>
+                        </div>
+                      );
+                    })}
+                    {hotkeyError && (
+                      <div className="text-[9.5px] text-amber-300 leading-tight pt-0.5">
+                        {hotkeyError}
+                      </div>
+                    )}
+                  </div>
+
                   {/* Auto-Updater Card */}
                   <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 flex items-center justify-between gap-2">
                     <div className="min-w-0">
@@ -1666,7 +1767,7 @@ export function BreakdownDeck({
         <footer className="shrink-0 px-4 py-2 border-t border-white/10 bg-[#05080f] flex items-center justify-between text-[10.5px] text-slate-400">
           <span className="truncate">{snapshot.statusNote}</span>
           <span className="font-mono-num shrink-0 ml-3">
-            F10 Toggle · F8 Lock · F9 Realign · Esc Close
+            {hotkeys.toggleDeck} Toggle · {hotkeys.toggleLock} Lock · {hotkeys.realign} Realign · Esc Close
           </span>
         </footer>
     </div>
