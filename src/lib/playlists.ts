@@ -34,6 +34,116 @@ export function playlistShort(key: PlaylistKey): string {
   return ALL_PLAYLISTS.find((p) => p.key === key)?.short ?? 'Auto';
 }
 
+const ARENA_NAMES: Record<string, string> = {
+  // DFH Stadium
+  stadium_p: 'DFH Stadium',
+  stadium_day_p: 'DFH Stadium (Day)',
+  stadium_foggy_p: 'DFH Stadium (Stormy)',
+  stadium_winter_p: 'DFH Stadium (Snowy)',
+  stadium_race_day_p: 'DFH Stadium (Circuit)',
+  // Mannfield
+  eurostadium_p: 'Mannfield',
+  eurostadium_night_p: 'Mannfield (Night)',
+  eurostadium_rainy_p: 'Mannfield (Stormy)',
+  eurostadium_snownight_p: 'Mannfield (Snowy)',
+  // Beckwith Park
+  park_p: 'Beckwith Park',
+  park_night_p: 'Beckwith Park (Midnight)',
+  park_rainy_p: 'Beckwith Park (Stormy)',
+  park_snowy_p: 'Beckwith Park (Snowy)',
+  // Urban Central
+  trainstation_p: 'Urban Central',
+  trainstation_night_p: 'Urban Central (Night)',
+  trainstation_dawn_p: 'Urban Central (Dawn)',
+  // Utopia Coliseum
+  utopiastadium_p: 'Utopia Coliseum',
+  utopiastadium_dusk_p: 'Utopia Coliseum (Dusk)',
+  utopiastadium_snow_p: 'Utopia Coliseum (Snowy)',
+  utopiastadium_lux_p: 'Utopia Coliseum (Gilded)',
+  // Champions Field
+  cs_p: 'Champions Field',
+  cs_day_p: 'Champions Field (Day)',
+  cs_hw_p: 'Rivals Arena',
+  // Wasteland
+  wasteland_s_p: 'Wasteland',
+  wasteland_night_s_p: 'Wasteland (Night)',
+  wasteland_grs_p: 'Wasteland (Pitched)',
+  wasteland_p: 'Wasteland',
+  wasteland_night_p: 'Wasteland (Night)',
+  // Neo Tokyo
+  neotokyo_standard_p: 'Neo Tokyo',
+  neotokyo_toon_p: 'Neo Tokyo (Comic)',
+  neotokyo_hax_p: 'Neo Tokyo (Hacked)',
+  neotokyo_p: 'Neo Tokyo',
+  // Starbase ARC
+  arc_standard_p: 'Starbase ARC',
+  arc_darc_p: 'Starbase ARC (Aftermath)',
+  // Aquadome
+  underwater_p: 'AquaDome',
+  underwater_grs_p: 'AquaDome (Salty Shallows)',
+  // Farmstead
+  farm_p: 'Farmstead',
+  farm_night_p: 'Farmstead (Night)',
+  farm_grs_p: 'Farmstead (Pitched)',
+  farm_hw_p: 'Farmstead (Spooky)',
+  // Salty Shores
+  beach_p: 'Salty Shores',
+  beach_night_p: 'Salty Shores (Night)',
+  beach_day_p: 'Salty Shores (Day)',
+  // Forbidden Temple
+  chn_stadium_p: 'Forbidden Temple',
+  chn_stadium_day_p: 'Forbidden Temple (Day)',
+  chn_stadium_fire_p: 'Forbidden Temple (Fire & Ice)',
+  // Neon Fields & Deadeye Canyon
+  music_p: 'Neon Fields',
+  outlaw_p: 'Deadeye Canyon',
+  outlaw_oasis_p: 'Deadeye Canyon (Oasis)',
+  // Sovereign Heights, Estadio Vida, Drift Woods, Boostfield Mall, Futura Garden, Parc de Paris
+  street_p: 'Sovereign Heights',
+  ff_dusk_p: 'Estadio Vida (Dusk)',
+  ff_day_p: 'Estadio Vida',
+  uf_day_p: 'Futura Garden',
+  mall_day_p: 'Boostfield Mall',
+  woods_p: 'Drift Woods',
+  woods_night_p: 'Drift Woods (Night)',
+  paname_dusk_p: 'Parc de Paris',
+  paname_day_p: 'Parc de Paris',
+  fiero_p: 'Fiesta Field',
+  // Extra Modes & Classics
+  hoopsstadium_p: 'Dunk House',
+  hoopsstreet_p: 'The Block',
+  shattershot_p: 'Core 707',
+  throwbackstadium_p: 'Throwback Stadium',
+  swoosh_p: 'Badlands',
+  labs_circlepillars_p: 'Pillars',
+  labs_cosmic_p: 'Cosmic',
+  labs_doublegoal_p: 'Double Goal',
+  labs_octagon_p: 'Octagon',
+  labs_underpass_p: 'Underpass',
+  labs_utopia_p: 'Utopia Retro',
+  labs_basin_p: 'Basin',
+  labs_corridor_p: 'Corridor',
+  labs_galleon_p: 'Galleon',
+  labs_holyfield_p: 'Holyfield',
+};
+
+export function formatArenaName(raw?: string | null): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return '';
+  const low = trimmed.toLowerCase();
+  if (ARENA_NAMES[low]) return ARENA_NAMES[low];
+  const withP = low.endsWith('_p') ? low : `${low}_p`;
+  if (ARENA_NAMES[withP]) return ARENA_NAMES[withP];
+
+  return trimmed
+    .replace(/_standard_p$/i, '')
+    .replace(/_p$/i, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
 export function getRatingForPlaylist(
   playlists: PlaylistRating[] | undefined,
   target: PlaylistKey,

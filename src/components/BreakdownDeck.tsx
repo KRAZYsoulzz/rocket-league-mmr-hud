@@ -29,11 +29,10 @@ import { RankEmblem } from './RankEmblem';
 import {
   ALL_PLAYLISTS,
   aggregateSquadSessionStats,
+  formatArenaName,
   formatMmrDelta,
-  formatShortTier,
   getRatingForPlaylist,
   playlistLabel,
-  playlistShort,
   sessionOverallStreak,
   tierColorClass,
   totalSessionMmrDelta,
@@ -224,9 +223,9 @@ export function BreakdownDeck({
               <div className="flex items-center gap-1.5 min-w-0">
                 {plat && (
                   <span
-                    className={`px-1 py-px rounded text-[8px] font-bold border leading-none shrink-0 ${plat.cls}`}
+                    className={`px-1.5 py-px rounded text-[8.5px] font-bold border leading-none shrink-0 ${plat.cls}`}
                   >
-                    {plat.code}
+                    {plat.label === 'Epic Games' ? 'Epic' : plat.label === 'Nintendo Switch' ? 'Switch' : plat.label}
                   </span>
                 )}
                 {p.clanTag && (
@@ -241,7 +240,7 @@ export function BreakdownDeck({
               <div className="flex items-center gap-1.5 shrink-0">
                 {r?.peakSource === 'tracker' && r?.peakRating != null && (
                   <span className="font-mono-num text-[10px] text-slate-400">
-                    PK {r.peakRating}
+                    Peak {r.peakRating}
                   </span>
                 )}
                 <RankEmblem
@@ -301,7 +300,7 @@ export function BreakdownDeck({
               </div>
               <div className="text-[11.5px] text-slate-300 mt-0.5 truncate">
                 <span className="font-semibold text-sky-300">{playlistLabel(activePlaylist)}</span>
-                {snapshot.arena ? ` · ${snapshot.arena}` : ''}
+                {snapshot.arena ? ` · ${formatArenaName(snapshot.arena)}` : ''}
                 {telemetry?.rlMonitorLabel ? ` · ${telemetry.rlMonitorLabel}` : ''}
               </div>
             </div>
@@ -476,11 +475,11 @@ export function BreakdownDeck({
                                           )}`}
                                         >
                                           {pl.tierName}
-                                          {pl.divisionName ? ` · ${pl.divisionName.replace('Division ', 'Div ')}` : ''}
+                                          {pl.divisionName ? ` · ${pl.divisionName}` : ''}
                                         </span>
                                         {pl.matchesPlayed != null && (
                                           <span className="text-[9.5px] text-slate-400 font-mono-num">
-                                            {pl.matchesPlayed} GP
+                                            {pl.matchesPlayed} {pl.matchesPlayed === 1 ? 'Game' : 'Games'}
                                           </span>
                                         )}
                                         {pl.winStreak != null && pl.winStreak !== 0 && (
@@ -490,8 +489,8 @@ export function BreakdownDeck({
                                             }`}
                                           >
                                             {pl.winStreak > 0
-                                              ? `W${pl.winStreak}`
-                                              : `L${Math.abs(pl.winStreak)}`}
+                                              ? `${pl.winStreak} Win Streak`
+                                              : `${Math.abs(pl.winStreak)} Loss Streak`}
                                           </span>
                                         )}
                                       </div>
@@ -503,7 +502,7 @@ export function BreakdownDeck({
                                     </div>
                                     {pl.peakSource === 'tracker' && pl.peakRating != null && (
                                       <div className="font-mono-num text-[9.5px] text-slate-300">
-                                        PK {pl.peakRating}
+                                        Peak {pl.peakRating}
                                       </div>
                                     )}
                                   </div>
@@ -591,12 +590,12 @@ export function BreakdownDeck({
                         {overallStreak > 0 && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/18 border border-emerald-400/40 text-emerald-200 leading-none">
                             <Flame className="w-3 h-3 text-amber-300" />
-                            W{overallStreak} Streak
+                            {overallStreak} Win Streak
                           </span>
                         )}
                         {overallStreak < 0 && (
                           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-500/18 border border-rose-400/40 text-rose-200 leading-none">
-                            L{Math.abs(overallStreak)} Streak
+                            {Math.abs(overallStreak)} Loss Streak
                           </span>
                         )}
                       </div>
@@ -659,12 +658,12 @@ export function BreakdownDeck({
                                       : 'bg-emerald-500/15 border-emerald-400/35 text-emerald-200'
                                   }`}
                                 >
-                                  {rec.streak >= 2 && <Flame className="w-2.5 h-2.5" />}W{rec.streak}
+                                  {rec.streak >= 2 && <Flame className="w-2.5 h-2.5" />}Win {rec.streak}
                                 </span>
                               )}
                               {rec.streak < 0 && (
                                 <span className="inline-flex items-center px-1.5 py-px rounded text-[10px] font-bold border bg-rose-500/18 border-rose-400/40 text-rose-200 leading-none">
-                                  L{Math.abs(rec.streak)}
+                                  Loss {Math.abs(rec.streak)}
                                 </span>
                               )}
                               {myRank && (
@@ -685,37 +684,47 @@ export function BreakdownDeck({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-1">
-                          <button
-                            onClick={() => onAdjustRecord(pl.key, -1, 0)}
-                            disabled={rec.wins === 0}
-                            title="Subtract 1 win"
-                            className="px-1.5 py-1 rounded bg-white/5 border border-white/10 text-slate-300 text-[10px] font-bold hover:bg-white/10 disabled:opacity-30 transition"
-                          >
-                            -W
-                          </button>
-                          <button
-                            onClick={() => onAdjustRecord(pl.key, 1, 0)}
-                            title="Add 1 win"
-                            className="px-2 py-1 rounded bg-emerald-500/15 border border-emerald-400/35 text-emerald-200 text-[10px] font-bold hover:bg-emerald-500/25 transition"
-                          >
-                            +W
-                          </button>
-                          <button
-                            onClick={() => onAdjustRecord(pl.key, 0, 1)}
-                            title="Add 1 loss"
-                            className="px-2 py-1 rounded bg-rose-500/15 border border-rose-400/35 text-rose-200 text-[10px] font-bold hover:bg-rose-500/25 transition"
-                          >
-                            +L
-                          </button>
-                          <button
-                            onClick={() => onAdjustRecord(pl.key, 0, -1)}
-                            disabled={rec.losses === 0}
-                            title="Subtract 1 loss"
-                            className="px-1.5 py-1 rounded bg-white/5 border border-white/10 text-slate-300 text-[10px] font-bold hover:bg-white/10 disabled:opacity-30 transition"
-                          >
-                            -L
-                          </button>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <div className="inline-flex items-center rounded border border-emerald-400/25 bg-black/35 overflow-hidden">
+                            <span className="px-1 text-[9px] font-bold text-emerald-300/80 border-r border-white/10">
+                              W
+                            </span>
+                            <button
+                              onClick={() => onAdjustRecord(pl.key, -1, 0)}
+                              disabled={rec.wins === 0}
+                              title="Subtract 1 win"
+                              className="w-[18px] h-[20px] text-[11px] font-bold text-slate-300 hover:bg-white/10 disabled:opacity-25 transition leading-none"
+                            >
+                              -
+                            </button>
+                            <button
+                              onClick={() => onAdjustRecord(pl.key, 1, 0)}
+                              title="Add 1 win"
+                              className="w-[18px] h-[20px] text-[11px] font-bold text-emerald-200 bg-emerald-500/15 hover:bg-emerald-500/30 transition leading-none"
+                            >
+                              +
+                            </button>
+                          </div>
+                          <div className="inline-flex items-center rounded border border-rose-400/25 bg-black/35 overflow-hidden">
+                            <span className="px-1 text-[9px] font-bold text-rose-300/80 border-r border-white/10">
+                              L
+                            </span>
+                            <button
+                              onClick={() => onAdjustRecord(pl.key, 0, -1)}
+                              disabled={rec.losses === 0}
+                              title="Subtract 1 loss"
+                              className="w-[18px] h-[20px] text-[11px] font-bold text-slate-300 hover:bg-white/10 disabled:opacity-25 transition leading-none"
+                            >
+                              -
+                            </button>
+                            <button
+                              onClick={() => onAdjustRecord(pl.key, 0, 1)}
+                              title="Add 1 loss"
+                              className="w-[18px] h-[20px] text-[11px] font-bold text-rose-200 bg-rose-500/15 hover:bg-rose-500/30 transition leading-none"
+                            >
+                              +
+                            </button>
+                          </div>
                         </div>
                       </div>
                     );
@@ -730,11 +739,16 @@ export function BreakdownDeck({
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-200">
                         Nightly Squad Stats
                       </span>
-                      {squadStats.length > 0 && (
-                        <span className="text-[10px] font-mono-num text-slate-400">
-                          ({filteredMatches.filter((m) => (m.players?.length ?? 0) > 0).length}G)
-                        </span>
-                      )}
+                      {squadStats.length > 0 && (() => {
+                        const gameCount = filteredMatches.filter(
+                          (m) => (m.players?.length ?? 0) > 0,
+                        ).length;
+                        return (
+                          <span className="text-[10px] font-mono-num text-slate-400">
+                            ({gameCount} {gameCount === 1 ? 'Game' : 'Games'})
+                          </span>
+                        );
+                      })()}
                     </div>
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <div className="inline-flex rounded-md border border-white/12 bg-black/40 p-0.5 text-[10px] font-semibold">
@@ -784,7 +798,7 @@ export function BreakdownDeck({
                               : 'border-white/10 bg-white/[0.03] text-slate-400 hover:text-slate-200'
                           }`}
                         >
-                          {playlistShort(modeKey)}
+                          {playlistLabel(modeKey)}
                         </button>
                       ))}
                     </div>
@@ -796,13 +810,13 @@ export function BreakdownDeck({
                         <thead>
                           <tr className="text-[9.5px] uppercase tracking-wider text-slate-400 border-b border-white/10">
                             <th className="py-1 pr-2 font-semibold">Player</th>
-                            <th className="py-1 px-1.5 text-right font-semibold">GP</th>
-                            <th className="py-1 px-1.5 text-right font-semibold">W-L</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">Games</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">Record</th>
                             <th className="py-1 px-1.5 text-right font-semibold">Score</th>
-                            <th className="py-1 px-1.5 text-right font-semibold">G</th>
-                            <th className="py-1 px-1.5 text-right font-semibold">A</th>
-                            <th className="py-1 px-1.5 text-right font-semibold">SV</th>
-                            <th className="py-1 px-1.5 text-right font-semibold">SH</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">Goals</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">Assists</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">Saves</th>
+                            <th className="py-1 px-1.5 text-right font-semibold">Shots</th>
                             <th className="py-1 pl-1.5 text-right font-semibold">Demos</th>
                           </tr>
                         </thead>
@@ -815,9 +829,9 @@ export function BreakdownDeck({
                                   <div className="flex items-center gap-1.5 min-w-0">
                                     {plat && (
                                       <span
-                                        className={`px-1 py-px rounded text-[8px] font-bold border leading-none shrink-0 ${plat.cls}`}
+                                        className={`px-1.5 py-px rounded text-[8.5px] font-bold border leading-none shrink-0 ${plat.cls}`}
                                       >
-                                        {plat.code}
+                                        {plat.label === 'Epic Games' ? 'Epic' : plat.label === 'Nintendo Switch' ? 'Switch' : plat.label}
                                       </span>
                                     )}
                                     <span className="font-semibold text-white truncate max-w-[140px]">
@@ -917,14 +931,16 @@ export function BreakdownDeck({
                                   {m.won ? 'WIN' : 'LOSS'}
                                 </span>
                                 <span className="font-semibold text-white shrink-0">
-                                  {playlistShort(m.playlist)}
+                                  {playlistLabel(m.playlist)}
                                 </span>
                                 {m.arena && (
-                                  <span className="text-slate-400 truncate">{m.arena}</span>
+                                  <span className="text-slate-400 truncate">
+                                    {formatArenaName(m.arena)}
+                                  </span>
                                 )}
                                 {m.overtime && (
-                                  <span className="text-[9.5px] px-1 rounded bg-amber-500/20 text-amber-200 font-semibold shrink-0">
-                                    OT
+                                  <span className="text-[9.5px] px-1.5 py-px rounded bg-amber-500/20 text-amber-200 font-semibold shrink-0">
+                                    Overtime
                                   </span>
                                 )}
                               </div>
@@ -953,10 +969,10 @@ export function BreakdownDeck({
                                     <tr className="text-[9px] uppercase tracking-wider text-slate-500">
                                       <th className="py-1 pr-2">Player</th>
                                       <th className="py-1 px-1.5 text-right">Score</th>
-                                      <th className="py-1 px-1.5 text-right">G</th>
-                                      <th className="py-1 px-1.5 text-right">A</th>
-                                      <th className="py-1 px-1.5 text-right">SV</th>
-                                      <th className="py-1 px-1.5 text-right">SH</th>
+                                      <th className="py-1 px-1.5 text-right">Goals</th>
+                                      <th className="py-1 px-1.5 text-right">Assists</th>
+                                      <th className="py-1 px-1.5 text-right">Saves</th>
+                                      <th className="py-1 px-1.5 text-right">Shots</th>
                                       <th className="py-1 pl-1.5 text-right">Demos</th>
                                     </tr>
                                   </thead>
@@ -1101,8 +1117,11 @@ export function BreakdownDeck({
                                   {pl.name.replace(/^Ranked\s+/i, '').replace(/\s+Matches$/i, '')}
                                 </div>
                                 <div className="text-[10px] text-slate-400 mt-0.5">
-                                  {formatShortTier(pl.tierName, pl.divisionName, true)}
-                                  {pl.matchesPlayed != null ? ` · ${pl.matchesPlayed} GP` : ''}
+                                  {pl.tierName}
+                                  {pl.divisionName ? ` · ${pl.divisionName}` : ''}
+                                  {pl.matchesPlayed != null
+                                    ? ` · ${pl.matchesPlayed} ${pl.matchesPlayed === 1 ? 'Game' : 'Games'}`
+                                    : ''}
                                 </div>
                               </div>
                             </div>
@@ -1112,7 +1131,7 @@ export function BreakdownDeck({
                               </div>
                               {pl.peakSource === 'tracker' && pl.peakRating != null && (
                                 <div className="font-mono-num text-[9.5px] text-slate-400">
-                                  PK {pl.peakRating}
+                                  Peak {pl.peakRating}
                                 </div>
                               )}
                             </div>
@@ -1170,12 +1189,12 @@ export function BreakdownDeck({
                     </select>
                   </div>
 
-                  <div className="flex flex-col gap-2 p-2.5 rounded-lg bg-white/[0.03] border border-white/10">
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <div className="flex flex-col gap-1.5 p-2 rounded-lg bg-white/[0.03] border border-white/10">
+                    <div className="flex items-center justify-between gap-2 text-[10.5px]">
                       <span className="font-semibold text-slate-200 inline-flex items-center gap-1.5">
                         HUD Alignment
                         <span
-                          className={`text-[9px] uppercase px-1.5 py-px rounded font-bold ${
+                          className={`text-[8.5px] uppercase px-1.5 py-px rounded font-bold ${
                             settings.hudScaleMode === 'auto'
                               ? 'bg-emerald-500/20 text-emerald-300'
                               : 'bg-amber-500/20 text-amber-200'
@@ -1200,39 +1219,57 @@ export function BreakdownDeck({
                             title="Reset X/Y offsets to 0px"
                             className="px-1.5 py-0.5 rounded border border-white/15 bg-white/5 hover:bg-white/10 text-[9.5px] font-semibold text-slate-300 transition"
                           >
-                            Reset X/Y
+                            Reset
                           </button>
                         )}
                       </div>
                     </div>
 
-                    <div className="flex flex-col gap-0.5">
-                      <div className="flex items-center justify-between text-[10px]">
-                        <span className="text-slate-300 font-medium">Size</span>
-                        <span className="font-mono-num text-sky-300 font-bold">
-                          {Math.round((settings.hudScale ?? 1.0) * 100)}%
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={0.5}
-                        max={1.3}
-                        step={0.01}
-                        value={settings.hudScale ?? 1.0}
-                        onChange={(e) =>
-                          updateSettings({
-                            hudScaleMode: 'manual',
-                            hudScale: Number(e.target.value),
-                          })
-                        }
-                        className="w-full accent-sky-400"
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <div className="flex flex-col gap-0.5">
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
+                      <label className="flex flex-col gap-0.5">
                         <div className="flex items-center justify-between text-[10px]">
-                          <span className="text-slate-300 font-medium">X Position</span>
+                          <span className="text-slate-300 font-medium">Size</span>
+                          <span className="font-mono-num text-sky-300 font-bold">
+                            {Math.round((settings.hudScale ?? 1.0) * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.5}
+                          max={1.3}
+                          step={0.01}
+                          value={settings.hudScale ?? 1.0}
+                          onChange={(e) =>
+                            updateSettings({
+                              hudScaleMode: 'manual',
+                              hudScale: Number(e.target.value),
+                            })
+                          }
+                          className="w-full h-1.5 accent-sky-400 cursor-pointer"
+                        />
+                      </label>
+
+                      <label className="flex flex-col gap-0.5">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="text-slate-300 font-medium">Opacity</span>
+                          <span className="font-mono-num text-sky-300 font-bold">
+                            {Math.round(settings.opacity * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.45}
+                          max={1}
+                          step={0.02}
+                          value={settings.opacity}
+                          onChange={(e) => updateSettings({ opacity: Number(e.target.value) })}
+                          className="w-full h-1.5 accent-sky-400 cursor-pointer"
+                        />
+                      </label>
+
+                      <label className="flex flex-col gap-0.5">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="text-slate-300 font-medium">X Offset</span>
                           <span className="font-mono-num text-sky-300 font-bold">
                             {(settings.hudOffsetX ?? 0) > 0
                               ? `+${settings.hudOffsetX}`
@@ -1252,13 +1289,13 @@ export function BreakdownDeck({
                               hudOffsetX: Number(e.target.value),
                             })
                           }
-                          className="w-full accent-sky-400"
+                          className="w-full h-1.5 accent-sky-400 cursor-pointer"
                         />
-                      </div>
+                      </label>
 
-                      <div className="flex flex-col gap-0.5">
+                      <label className="flex flex-col gap-0.5">
                         <div className="flex items-center justify-between text-[10px]">
-                          <span className="text-slate-300 font-medium">Y Position</span>
+                          <span className="text-slate-300 font-medium">Y Offset</span>
                           <span className="font-mono-num text-sky-300 font-bold">
                             {(settings.hudOffsetY ?? 0) > 0
                               ? `+${settings.hudOffsetY}`
@@ -1278,28 +1315,10 @@ export function BreakdownDeck({
                               hudOffsetY: Number(e.target.value),
                             })
                           }
-                          className="w-full accent-sky-400"
+                          className="w-full h-1.5 accent-sky-400 cursor-pointer"
                         />
-                      </div>
+                      </label>
                     </div>
-                  </div>
-
-                  <div className="flex flex-col gap-1 p-2.5 rounded-lg bg-white/[0.03] border border-white/10">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="font-semibold text-slate-200">HUD Opacity</span>
-                      <span className="font-mono-num text-sky-300 font-bold">
-                        {Math.round(settings.opacity * 100)}%
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.45}
-                      max={1}
-                      step={0.02}
-                      value={settings.opacity}
-                      onChange={(e) => updateSettings({ opacity: Number(e.target.value) })}
-                      className="w-full accent-sky-400"
-                    />
                   </div>
 
                   <label className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-white/[0.03] border border-white/10 cursor-pointer">

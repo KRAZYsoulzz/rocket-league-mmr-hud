@@ -5,6 +5,7 @@ import {
   DEMO_SNAPSHOT,
   aggregateSquadSessionStats,
   averageTeamMmr,
+  formatArenaName,
   formatShortTier,
   getRatingForPlaylist,
   rankEmblemSrc,
@@ -74,5 +75,22 @@ describe('playlist & color helpers', () => {
     expect(platformBadge('epic')?.code).toBe('EPC');
     expect(platformBadge('xbl')?.code).toBe('XBL');
     expect(platformBadge('psn')?.code).toBe('PSN');
+  });
+
+  it('formats internal Rocket League arena codes into clean map names', () => {
+    expect(formatArenaName('cs_day_p')).toBe('Champions Field (Day)');
+    expect(formatArenaName('mall_day_p')).toBe('Boostfield Mall');
+    expect(formatArenaName('Park_P')).toBe('Beckwith Park');
+    expect(formatArenaName('Park_Snowy_P')).toBe('Beckwith Park (Snowy)');
+    expect(formatArenaName('TrainStation_Dawn_P')).toBe('Urban Central (Dawn)');
+    expect(formatArenaName('EuroStadium_Rainy_P')).toBe('Mannfield (Stormy)');
+    expect(formatArenaName('CHN_Stadium_Day_P')).toBe('Forbidden Temple (Day)');
+    expect(formatArenaName('FF_Dusk_P')).toBe('Estadio Vida (Dusk)');
+    expect(formatArenaName('UF_Day_P')).toBe('Futura Garden');
+    expect(formatArenaName('NeoTokyo_Standard_P')).toBe('Neo Tokyo');
+    expect(formatArenaName('Wasteland_GRS_P')).toBe('Wasteland (Pitched)');
+    expect(formatArenaName('EuroStadium_P')).toBe('Mannfield');
+    expect(formatArenaName('street_p')).toBe('Sovereign Heights');
+    expect(formatArenaName('future_custom_map_p')).toBe('Future Custom Map');
   });
 });
