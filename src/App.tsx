@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { BreakdownDeck, type DeckTab } from './components/BreakdownDeck';
+import { DashboardView } from './components/DashboardView';
 import { HudWings } from './components/HudWings';
 import { DEMO_BOOST, DEMO_SESSION, DEMO_SNAPSHOT } from './lib/playlists';
 import { bridge, isTauri, listenSafe } from './lib/tauriBridge';
@@ -19,6 +20,8 @@ import type {
 const DEFAULT_SETTINGS: AppSettings = {
   autoScan: true,
   monitorIndex: -1, // Auto-follow Rocket League monitor across 1080p / 1440p dual setup
+  displayMode: 'overlay',
+  dashboardMonitorIndex: -1,
   mmrApiBase: 'https://mmr.kmdw.dev',
   rapidApiKey: '',
   opacity: 0.96,
@@ -349,6 +352,22 @@ export default function App() {
   };
 
   if (mode === 'hud') {
+    if (settings.displayMode === 'dashboard') {
+      return (
+        <DashboardView
+          settings={settings}
+          updateSettings={updateSettings}
+          snapshot={snapshot}
+          boostByPid={boostByPid}
+          session={session}
+          telemetry={telemetry}
+          activePlaylist={activePlaylist}
+          onOpenDeck={openDeck}
+          onMinimize={() => void bridge.minimize()}
+          onClose={() => void bridge.close()}
+        />
+      );
+    }
     return (
       <HudWings
         inDesktop={inDesktop}

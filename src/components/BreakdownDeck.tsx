@@ -1248,6 +1248,54 @@ export function BreakdownDeck({
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-[12px]">
                 {/* Left Column: Overlay & Monitor */}
                 <div className="flex flex-col gap-3">
+                  <div className="flex flex-col gap-1.5 p-2.5 rounded-lg bg-white/[0.03] border border-white/10">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-200">
+                        Display Mode
+                      </span>
+                      <div className="inline-flex rounded-md border border-white/12 bg-black/40 p-0.5 text-[10px] font-semibold">
+                        <button
+                          type="button"
+                          onClick={() => updateSettings({ displayMode: 'overlay' })}
+                          className={`px-2 py-0.5 rounded transition ${
+                            (settings.displayMode ?? 'overlay') === 'overlay'
+                              ? 'bg-sky-500/25 text-sky-100'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          In-Game Overlay
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateSettings({ displayMode: 'dashboard' })}
+                          className={`px-2 py-0.5 rounded transition ${
+                            settings.displayMode === 'dashboard'
+                              ? 'bg-sky-500/25 text-sky-100'
+                              : 'text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          Second Monitor
+                        </button>
+                      </div>
+                    </div>
+                    {settings.displayMode === 'dashboard' && (
+                      <select
+                        value={settings.dashboardMonitorIndex ?? -1}
+                        onChange={(e) =>
+                          updateSettings({ dashboardMonitorIndex: Number(e.target.value) })
+                        }
+                        className="px-2 py-1.5 rounded-md bg-slate-900 border border-white/15 text-[11px] text-white"
+                      >
+                        <option value={-1}>Auto (Secondary / Non-RL Monitor)</option>
+                        {monitors.map((m) => (
+                          <option key={m.index} value={m.index}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+
                   <div className="flex flex-col gap-1">
                     <span className="text-[11px] font-semibold text-slate-200">
                       Overlay Monitor

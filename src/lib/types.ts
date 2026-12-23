@@ -88,6 +88,10 @@ export interface AppSettings {
   autoScan: boolean;
   /** -1 = Auto (follow Rocket League monitor), >= 0 = explicit monitor index */
   monitorIndex: number;
+  /** 'overlay' = transparent top wings over RL; 'dashboard' = full at-a-glance window on secondary monitor */
+  displayMode?: 'overlay' | 'dashboard';
+  /** Monitor index for Second-Monitor Dashboard (-1 = auto-pick non-RL / secondary monitor) */
+  dashboardMonitorIndex?: number;
   mmrApiBase: string;
   rapidApiKey: string;
   opacity: number;

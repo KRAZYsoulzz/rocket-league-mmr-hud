@@ -55,13 +55,38 @@ fn resolve_models_dir(app: &AppHandle) -> PathBuf {
     PathBuf::from("src-tauri/resources/models")
 }
 
+static DASHBOARD_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DASHBOARD_MONITOR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+fn resolve_secondary_monitor(explicit_idx: i32, rl_monitor_idx: i32) -> capture::MonitorInfo {
+    if explicit_idx >= 0 {
+        return resolve_monitor(explicit_idx);
+    }
+    let mons = capture::list_monitors();
+    if mons.len() > 1 {
+        let rl_mon = resolve_monitor(rl_monitor_idx);
+        if let Some(other) = mons.into_iter().find(|m| m.index != rl_mon.index) {
+            return other;
+        }
+    }
+    resolve_monitor(rl_monitor_idx)
+}
+
 /// Positions and sizes the overlay window in exact Win32 physical pixels so dual-monitor
 /// setups with negative coordinates (e.g. -2560x0 1440p + 0x0 1080p) and mixed DPI never drift.
 pub(crate) fn apply_overlay_geometry(app: &AppHandle, mode: &str, monitor_index: i32) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
-    let mon = resolve_monitor(monitor_index);
+    let is_dashboard = DASHBOARD_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    let mon = if mode == "deck" {
+        resolve_monitor(monitor_index)
+    } else if is_dashboard {
+        let dash_idx = DASHBOARD_MONITOR.load(std::sync::atomic::Ordering::Relaxed);
+        resolve_secondary_monitor(dash_idx, monitor_index)
+    } else {
+        resolve_monitor(monitor_index)
+    };
     let scale = mon.scale_factor.max(1.0);
 
     if mode == "deck" {
@@ -79,6 +104,20 @@ pub(crate) fn apply_overlay_geometry(app: &AppHandle, mode: &str, monitor_index:
         set_window_topmost(&win, true);
         let _ = win.show();
         let _ = win.set_focus();
+    } else if is_dashboard {
+        let target_w = ((1060.0 * scale).round() as i32).min(mon.width - 40).max(760) as u32;
+        let target_h = ((525.0 * scale).round() as i32).min(mon.height - 60).max(440) as u32;
+        let pos_x = mon.x + ((mon.width - target_w as i32) / 2).max(0);
+        let pos_y = mon.y + ((mon.height - target_h as i32) / 2).max(0);
+
+        apply_rounded_corners(&win, false, 14);
+        set_window_non_activating(&win, false);
+        let _ = win.set_ignore_cursor_events(false);
+        set_window_click_through(&win, false);
+        set_window_topmost(&win, false);
+        let _ = win.set_size(PhysicalSize::new(target_w, target_h));
+        let _ = win.set_position(PhysicalPosition::new(pos_x, pos_y));
+        let _ = win.show();
     } else {
         // Tall enough for 3v3 / 4v4 wings cleanly flanking RL's top score bug without clipping
         let hud_h = ((176.0 * scale).round() as u32).min(mon.height.max(120) as u32);
@@ -129,21 +168,40 @@ fn state_save(app: AppHandle, state: Value, app_state: State<'_, AppState>) -> b
     if let Some(auto) = state.get("autoScan").and_then(|v| v.as_bool()) {
         app_state.watcher.set_auto_scan(auto);
     }
+    let mut relayout = false;
+    if let Some(dm) = state.get("displayMode").and_then(|v| v.as_str()) {
+        let next_dash = dm == "dashboard";
+        let prev_dash = DASHBOARD_MODE.swap(next_dash, std::sync::atomic::Ordering::Relaxed);
+        if prev_dash != next_dash {
+            relayout = true;
+        }
+    }
+    if let Some(dmi) = state.get("dashboardMonitorIndex").and_then(|v| v.as_i64()) {
+        let next_idx = dmi as i32;
+        let prev_idx = DASHBOARD_MONITOR.swap(next_idx, std::sync::atomic::Ordering::Relaxed);
+        if prev_idx != next_idx {
+            relayout = true;
+        }
+    }
     if let Some(idx) = state.get("monitorIndex").and_then(|v| v.as_i64()) {
         let prev = app_state.watcher.current_monitor_index();
         let next = idx as i32;
         app_state.watcher.set_monitor_index(next);
         if prev != next {
-            let mode = {
-                let st = app_state.win_mgr.lock().unwrap_or_else(|e| e.into_inner());
-                if matches!(st.mode, HudMode::Deck) {
-                    "deck"
-                } else {
-                    "hud"
-                }
-            };
-            apply_overlay_geometry(&app, mode, next);
+            relayout = true;
         }
+    }
+    if relayout {
+        let mode = {
+            let st = app_state.win_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(st.mode, HudMode::Deck) {
+                "deck"
+            } else {
+                "hud"
+            }
+        };
+        let mon_idx = app_state.watcher.current_monitor_index();
+        apply_overlay_geometry(&app, mode, mon_idx);
     }
     write_json_atomic(&state_file(), &state)
 }
@@ -797,6 +855,12 @@ pub fn run() {
                 }
                 if let Some(idx) = saved.get("monitorIndex").and_then(|v| v.as_i64()) {
                     initial_monitor = idx as i32;
+                }
+                if let Some(dm) = saved.get("displayMode").and_then(|v| v.as_str()) {
+                    DASHBOARD_MODE.store(dm == "dashboard", std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(dmi) = saved.get("dashboardMonitorIndex").and_then(|v| v.as_i64()) {
+                    DASHBOARD_MONITOR.store(dmi as i32, std::sync::atomic::Ordering::Relaxed);
                 }
                 // If user already has a saved HUD scale from a previous session, keep it rock-solid
                 // instead of auto-overwriting it mid-session (user can press their realign hotkey anytime)
