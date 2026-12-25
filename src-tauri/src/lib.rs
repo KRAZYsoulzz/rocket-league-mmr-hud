@@ -57,6 +57,129 @@ fn resolve_models_dir(app: &AppHandle) -> PathBuf {
 
 static DASHBOARD_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DASHBOARD_MONITOR: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+static LAUNCH_WITH_RL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STANDBY_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RL_SEEN_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static RL_GONE_SINCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+const STARTUP_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const STARTUP_REG_VALUE: &str = "ScoreWings";
+const RL_HIDE_GRACE_MS: u64 = 6_000;
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "windows")]
+fn set_launch_with_rl_startup(enabled: bool) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let res = if enabled {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let cmd_val = format!("\"{}\" --watch-rl", exe.to_string_lossy());
+        std::process::Command::new("reg")
+            .args([
+                "add",
+                STARTUP_REG_KEY,
+                "/v",
+                STARTUP_REG_VALUE,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &cmd_val,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    } else {
+        std::process::Command::new("reg")
+            .args(["delete", STARTUP_REG_KEY, "/v", STARTUP_REG_VALUE, "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+    };
+
+    match res {
+        Ok(out) => {
+            if !out.status.success() && enabled {
+                append_diag_log(
+                    "warn",
+                    "startup",
+                    "Failed to update Windows startup Run key",
+                    Some(&json!({ "stderr": String::from_utf8_lossy(&out.stderr).trim() })),
+                );
+            }
+        }
+        Err(e) => append_diag_log("warn", "startup", &format!("reg.exe failed: {e}"), None),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_launch_with_rl_startup(_enabled: bool) {}
+
+pub(crate) fn sync_window_with_rl_state(app: &AppHandle, rl_found: bool) {
+    use std::sync::atomic::Ordering;
+
+    if !LAUNCH_WITH_RL.load(Ordering::Relaxed) {
+        RL_GONE_SINCE_MS.store(0, Ordering::Relaxed);
+        return;
+    }
+
+    if rl_found {
+        RL_GONE_SINCE_MS.store(0, Ordering::Relaxed);
+        RL_SEEN_ACTIVE.store(true, Ordering::Relaxed);
+        if STANDBY_HIDDEN.swap(false, Ordering::Relaxed) {
+            let mon_idx = app
+                .try_state::<AppState>()
+                .map(|st| st.watcher.current_monitor_index())
+                .unwrap_or(-1);
+            append_diag_log(
+                "info",
+                "startup",
+                "Rocket League detected — waking ScoreWings from standby",
+                None,
+            );
+            apply_overlay_geometry(app, "hud", mon_idx);
+        }
+        return;
+    }
+
+    // Don't hide while the user is actively inside the Deck / Settings panel
+    let in_deck = app
+        .try_state::<AppState>()
+        .map(|st| matches!(st.win_mgr.lock().unwrap_or_else(|e| e.into_inner()).mode, HudMode::Deck))
+        .unwrap_or(false);
+    if in_deck || STANDBY_HIDDEN.load(Ordering::Relaxed) || !RL_SEEN_ACTIVE.load(Ordering::Relaxed) {
+        RL_GONE_SINCE_MS.store(0, Ordering::Relaxed);
+        return;
+    }
+
+    let now = now_epoch_ms();
+    let gone_since = RL_GONE_SINCE_MS.load(Ordering::Relaxed);
+    if gone_since == 0 {
+        RL_GONE_SINCE_MS.store(now, Ordering::Relaxed);
+        return;
+    }
+    if now.saturating_sub(gone_since) >= RL_HIDE_GRACE_MS {
+        RL_GONE_SINCE_MS.store(0, Ordering::Relaxed);
+        RL_SEEN_ACTIVE.store(false, Ordering::Relaxed);
+        STANDBY_HIDDEN.store(true, Ordering::Relaxed);
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+        }
+        append_diag_log(
+            "info",
+            "startup",
+            "Rocket League closed — returning ScoreWings to silent standby",
+            None,
+        );
+    }
+}
 
 fn resolve_secondary_monitor(explicit_idx: i32, rl_monitor_idx: i32) -> capture::MonitorInfo {
     if explicit_idx >= 0 {
@@ -139,6 +262,9 @@ pub(crate) fn apply_overlay_geometry(app: &AppHandle, mode: &str, monitor_index:
 }
 
 pub(crate) fn reposition_hud_if_in_hud_mode(app: &AppHandle, monitor_index: i32) {
+    if STANDBY_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let is_hud = app
         .try_state::<AppState>()
         .map(|st| !matches!(st.win_mgr.lock().unwrap_or_else(|e| e.into_inner()).mode, HudMode::Deck))
@@ -183,6 +309,15 @@ fn state_save(app: AppHandle, state: Value, app_state: State<'_, AppState>) -> b
             relayout = true;
         }
     }
+    if let Some(lwr) = state.get("launchWithRl").and_then(|v| v.as_bool()) {
+        let prev = LAUNCH_WITH_RL.swap(lwr, std::sync::atomic::Ordering::Relaxed);
+        if prev != lwr {
+            set_launch_with_rl_startup(lwr);
+            if !lwr && STANDBY_HIDDEN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                relayout = true;
+            }
+        }
+    }
     if let Some(idx) = state.get("monitorIndex").and_then(|v| v.as_i64()) {
         let prev = app_state.watcher.current_monitor_index();
         let next = idx as i32;
@@ -219,6 +354,9 @@ fn window_set_mode(app: AppHandle, app_state: State<'_, AppState>, mode: String)
     }
     if !matches!(next_mode, HudMode::Deck) {
         let _ = app.emit("hud:click-through-changed", true);
+    }
+    if STANDBY_HIDDEN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
     }
     let mon_idx = app_state.watcher.current_monitor_index();
     apply_overlay_geometry(&app, &mode, mon_idx);
@@ -801,6 +939,12 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            STANDBY_HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
+            let mon_idx = app
+                .try_state::<AppState>()
+                .map(|st| st.watcher.current_monitor_index())
+                .unwrap_or(-1);
+            apply_overlay_geometry(app, "hud", mon_idx);
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
@@ -862,6 +1006,13 @@ pub fn run() {
                 if let Some(dmi) = saved.get("dashboardMonitorIndex").and_then(|v| v.as_i64()) {
                     DASHBOARD_MONITOR.store(dmi as i32, std::sync::atomic::Ordering::Relaxed);
                 }
+                if let Some(lwr) = saved.get("launchWithRl").and_then(|v| v.as_bool()) {
+                    LAUNCH_WITH_RL.store(lwr, std::sync::atomic::Ordering::Relaxed);
+                    // Keep the Windows Run key pointing at the current executable path after updates
+                    if lwr && !cfg!(debug_assertions) {
+                        set_launch_with_rl_startup(true);
+                    }
+                }
                 // If user already has a saved HUD scale from a previous session, keep it rock-solid
                 // instead of auto-overwriting it mid-session (user can press their realign hotkey anytime)
                 if saved.get("hudScale").and_then(|v| v.as_f64()).is_some() {
@@ -875,9 +1026,21 @@ pub fn run() {
                 }
             }
 
+            let watch_rl_arg = std::env::args().any(|a| a == "--watch-rl");
             if let Some(main_win) = app.get_webview_window("main") {
                 set_window_topmost(&main_win, true);
-                apply_overlay_geometry(&handle, "hud", initial_monitor);
+                if watch_rl_arg && LAUNCH_WITH_RL.load(std::sync::atomic::Ordering::Relaxed) {
+                    STANDBY_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = main_win.hide();
+                    append_diag_log(
+                        "info",
+                        "startup",
+                        "Started in silent --watch-rl standby mode",
+                        None,
+                    );
+                } else {
+                    apply_overlay_geometry(&handle, "hud", initial_monitor);
+                }
 
                 let app_for_ev = handle.clone();
                 main_win.on_window_event(move |ev| match ev {

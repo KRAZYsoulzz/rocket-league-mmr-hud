@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { BreakdownDeck, type DeckTab } from './components/BreakdownDeck';
+import { ChangelogModal } from './components/ChangelogModal';
 import { DashboardView } from './components/DashboardView';
 import { HudWings } from './components/HudWings';
 import { DEMO_BOOST, DEMO_SESSION, DEMO_SNAPSHOT } from './lib/playlists';
@@ -22,6 +23,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   monitorIndex: -1, // Auto-follow Rocket League monitor across 1080p / 1440p dual setup
   displayMode: 'overlay',
   dashboardMonitorIndex: -1,
+  launchWithRl: false,
   mmrApiBase: 'https://mmr.kmdw.dev',
   rapidApiKey: '',
   opacity: 0.96,
@@ -65,6 +67,8 @@ export default function App() {
   const [telemetry, setTelemetry] = useState<SystemTelemetryStatus | null>(null);
   const [appVersion, setAppVersion] = useState<string>('0.1.0');
   const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatus>({ state: 'idle' });
+  const [showChangelog, setShowChangelog] = useState(false);
+  const changelogOpenedDeckRef = useRef(false);
 
   // Zero fake data in live desktop overlay; browser preview fixture only outside Tauri
   const [snapshot, setSnapshot] = useState<ScoreboardSnapshot>(
@@ -119,6 +123,15 @@ export default function App() {
       if (ocr) setOcrStatus(ocr);
       if (sys) setTelemetry(sys);
       if (ver) setAppVersion(ver);
+      if (ver && saved?.lastSeenVersion !== ver) {
+        const displayMode = saved?.displayMode ?? 'overlay';
+        if (displayMode !== 'dashboard') {
+          changelogOpenedDeckRef.current = true;
+          setMode('deck');
+          void bridge.setMode('deck');
+        }
+        setShowChangelog(true);
+      }
       if (curSnap) {
         setSnapshot(curSnap);
         if (curSnap.players[0]) setSelectedPlayer(curSnap.players[0].lookupName);
@@ -351,21 +364,35 @@ export default function App() {
     );
   };
 
+  const dismissChangelog = () => {
+    setShowChangelog(false);
+    updateSettings({ lastSeenVersion: appVersion });
+    if (changelogOpenedDeckRef.current) {
+      changelogOpenedDeckRef.current = false;
+      backToHud();
+    }
+  };
+
   if (mode === 'hud') {
     if (settings.displayMode === 'dashboard') {
       return (
-        <DashboardView
-          settings={settings}
-          updateSettings={updateSettings}
-          snapshot={snapshot}
-          boostByPid={boostByPid}
-          session={session}
-          telemetry={telemetry}
-          activePlaylist={activePlaylist}
-          onOpenDeck={openDeck}
-          onMinimize={() => void bridge.minimize()}
-          onClose={() => void bridge.close()}
-        />
+        <>
+          <DashboardView
+            settings={settings}
+            updateSettings={updateSettings}
+            snapshot={snapshot}
+            boostByPid={boostByPid}
+            session={session}
+            telemetry={telemetry}
+            activePlaylist={activePlaylist}
+            onOpenDeck={openDeck}
+            onMinimize={() => void bridge.minimize()}
+            onClose={() => void bridge.close()}
+          />
+          {showChangelog && (
+            <ChangelogModal version={appVersion} onDismiss={dismissChangelog} />
+          )}
+        </>
       );
     }
     return (
@@ -446,6 +473,9 @@ export default function App() {
           onManualLookup={(q, p) => void handleManualLookup(q, p)}
         />
       </div>
+      {showChangelog && (
+        <ChangelogModal version={appVersion} onDismiss={dismissChangelog} />
+      )}
     </div>
   );
 }

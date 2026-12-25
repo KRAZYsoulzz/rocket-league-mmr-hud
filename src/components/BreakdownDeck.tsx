@@ -1296,6 +1296,23 @@ export function BreakdownDeck({
                     )}
                   </div>
 
+                  <label className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-white/[0.03] border border-white/10 cursor-pointer">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-white text-[11.5px]">
+                        Launch with Rocket League
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        Wait silently on Windows startup &amp; appear when RL opens.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.launchWithRl ?? false}
+                      onChange={(e) => updateSettings({ launchWithRl: e.target.checked })}
+                      className="w-4 h-4 shrink-0 accent-sky-400"
+                    />
+                  </label>
+
                   <div className="flex flex-col gap-1">
                     <span className="text-[11px] font-semibold text-slate-200">
                       Overlay Monitor

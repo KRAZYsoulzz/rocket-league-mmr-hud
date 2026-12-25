@@ -480,6 +480,8 @@ impl WatcherController {
                             cfg.rl_monitor_label = mon.label.clone();
                         }
 
+                        crate::sync_window_with_rl_state(&app, vis.fortnite_found);
+
                         if last_rl_state != Some(rl_active) {
                             last_rl_state = Some(rl_active);
                             let _ = app.emit(

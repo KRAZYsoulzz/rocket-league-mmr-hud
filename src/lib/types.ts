@@ -92,6 +92,10 @@ export interface AppSettings {
   displayMode?: 'overlay' | 'dashboard';
   /** Monitor index for Second-Monitor Dashboard (-1 = auto-pick non-RL / secondary monitor) */
   dashboardMonitorIndex?: number;
+  /** Run silently on Windows startup and automatically appear when Rocket League opens */
+  launchWithRl?: boolean;
+  /** Last app version whose changelog pop-up the user dismissed */
+  lastSeenVersion?: string;
   mmrApiBase: string;
   rapidApiKey: string;
   opacity: number;
