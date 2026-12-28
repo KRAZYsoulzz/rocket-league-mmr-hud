@@ -630,7 +630,8 @@ impl WatcherController {
                             }
                         }
 
-                        crate::sync_window_with_rl_state(&app, vis.fortnite_found);
+                        let rl_alive = crate::capture::is_rocket_league_running();
+                        crate::sync_window_with_rl_state(&app, rl_alive);
 
                         apply_rl_presence_update(
                             &app,

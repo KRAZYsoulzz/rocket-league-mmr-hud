@@ -10,6 +10,16 @@ interface ChangelogRelease {
 
 const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '0.1.24',
+    title: 'Reliable Auto-Close with Rocket League',
+    date: 'Dec 2026',
+    highlights: [
+      'ScoreWings now closes cleanly back to silent standby ~1.5s after Rocket League exits — even if you left the Deck/Settings panel open.',
+      'Alt-tabbing or minimizing Rocket League no longer tricks ScoreWings into hiding mid-session (uses dedicated minimized-safe RL detection).',
+      'Global hotkeys (F8 / F9 / F10 or custom bindings) automatically pause while in standby so they never interfere with other apps.',
+    ],
+  },
+  {
     version: '0.1.23',
     title: 'Background MMR Pool, Smooth Boost Store & Log Tailer',
     date: 'Dec 2026',

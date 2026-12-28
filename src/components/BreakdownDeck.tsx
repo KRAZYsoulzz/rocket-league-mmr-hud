@@ -1242,10 +1242,10 @@ export function BreakdownDeck({
                   <label className="flex items-center justify-between gap-3 p-2.5 rounded-lg bg-white/[0.03] border border-white/10 cursor-pointer">
                     <div className="min-w-0">
                       <div className="font-semibold text-white text-[11.5px]">
-                        Launch with Rocket League
+                        Launch &amp; close with Rocket League
                       </div>
                       <div className="text-[10px] text-slate-400">
-                        Wait silently on Windows startup &amp; appear when RL opens.
+                        Opens when RL starts &amp; closes back to silent standby when RL exits.
                       </div>
                     </div>
                     <input

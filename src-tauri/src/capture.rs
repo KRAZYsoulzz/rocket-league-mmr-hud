@@ -423,6 +423,65 @@ pub fn is_fortnite_hwnd(hwnd: HWND) -> bool {
     }
 }
 
+/// Fast Win32 check (zero OpenProcess handles — 100% EAC-safe) that detects
+/// whether Rocket League is still running, even when minimized or alt-tabbed.
+pub fn is_rocket_league_running() -> bool {
+    #[cfg(windows)]
+    {
+        struct AliveCtx {
+            self_pid: u32,
+            found: bool,
+        }
+        unsafe extern "system" fn alive_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam.0 as *mut AliveCtx);
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == ctx.self_pid {
+                return BOOL(1);
+            }
+            let mut class_buf = [0u16; 64];
+            let class_len = GetClassNameW(hwnd, &mut class_buf) as usize;
+            if class_len == 0 {
+                return BOOL(1);
+            }
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
+            let mut title_buf = [0u16; 64];
+            let title_len = GetWindowTextW(hwnd, &mut title_buf) as usize;
+            if title_len == 0 {
+                return BOOL(1);
+            }
+            let title = String::from_utf16_lossy(&title_buf[..title_len]);
+            let trimmed = title.trim();
+            if (class_name.eq_ignore_ascii_case("LaunchUnrealUWindowsClient")
+                && trimmed
+                    .get(..13)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Rocket League")))
+                || trimmed.eq_ignore_ascii_case("Rocket League")
+                || trimmed.to_ascii_lowercase().contains("rocket league (64-bit")
+            {
+                ctx.found = true;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let mut ctx = AliveCtx {
+            self_pid: std::process::id(),
+            found: false,
+        };
+        unsafe {
+            let _ = EnumWindows(
+                Some(alive_enum_proc),
+                LPARAM(&mut ctx as *mut AliveCtx as isize),
+            );
+        }
+        ctx.found
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
 #[cfg(windows)]
 struct VisibilityScanCtx {
     self_pid: u32,

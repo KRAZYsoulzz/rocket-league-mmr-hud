@@ -64,7 +64,7 @@ static RL_GONE_SINCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 const STARTUP_REG_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_REG_VALUE: &str = "ScoreWings";
-const RL_HIDE_GRACE_MS: u64 = 6_000;
+const RL_HIDE_GRACE_MS: u64 = 1_500;
 
 fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -134,6 +134,7 @@ pub(crate) fn sync_window_with_rl_state(app: &AppHandle, rl_found: bool) {
         RL_GONE_SINCE_MS.store(0, Ordering::Relaxed);
         RL_SEEN_ACTIVE.store(true, Ordering::Relaxed);
         if STANDBY_HIDDEN.swap(false, Ordering::Relaxed) {
+            input_hooks::set_hotkeys_paused(false);
             let mon_idx = app
                 .try_state::<AppState>()
                 .map(|st| st.watcher.current_monitor_index())
@@ -149,12 +150,7 @@ pub(crate) fn sync_window_with_rl_state(app: &AppHandle, rl_found: bool) {
         return;
     }
 
-    // Don't hide while the user is actively inside the Deck / Settings panel
-    let in_deck = app
-        .try_state::<AppState>()
-        .map(|st| matches!(st.win_mgr.lock().unwrap_or_else(|e| e.into_inner()).mode, HudMode::Deck))
-        .unwrap_or(false);
-    if in_deck || STANDBY_HIDDEN.load(Ordering::Relaxed) || !RL_SEEN_ACTIVE.load(Ordering::Relaxed) {
+    if STANDBY_HIDDEN.load(Ordering::Relaxed) || !RL_SEEN_ACTIVE.load(Ordering::Relaxed) {
         RL_GONE_SINCE_MS.store(0, Ordering::Relaxed);
         return;
     }
@@ -169,6 +165,14 @@ pub(crate) fn sync_window_with_rl_state(app: &AppHandle, rl_found: bool) {
         RL_GONE_SINCE_MS.store(0, Ordering::Relaxed);
         RL_SEEN_ACTIVE.store(false, Ordering::Relaxed);
         STANDBY_HIDDEN.store(true, Ordering::Relaxed);
+        input_hooks::set_hotkeys_paused(true);
+        if let Some(st_handle) = app.try_state::<AppState>() {
+            let mut st = st_handle.win_mgr.lock().unwrap_or_else(|e| e.into_inner());
+            st.mode = HudMode::Hud;
+            st.click_through = true;
+        }
+        let _ = app.emit("hud:mode-changed", "hud");
+        let _ = app.emit("hud:click-through-changed", true);
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.hide();
         }
@@ -916,6 +920,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             STANDBY_HIDDEN.store(false, std::sync::atomic::Ordering::Relaxed);
+            input_hooks::set_hotkeys_paused(false);
             let mon_idx = app
                 .try_state::<AppState>()
                 .map(|st| st.watcher.current_monitor_index())
@@ -1010,6 +1015,7 @@ pub fn run() {
                 set_window_topmost(&main_win, true);
                 if watch_rl_arg && LAUNCH_WITH_RL.load(std::sync::atomic::Ordering::Relaxed) {
                     STANDBY_HIDDEN.store(true, std::sync::atomic::Ordering::Relaxed);
+                    input_hooks::set_hotkeys_paused(true);
                     let _ = main_win.hide();
                     append_diag_log(
                         "info",
