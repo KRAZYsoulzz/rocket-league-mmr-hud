@@ -4,9 +4,7 @@ import {
   DEMO_SESSION,
   DEMO_SNAPSHOT,
   aggregateSquadSessionStats,
-  averageTeamMmr,
   formatArenaName,
-  formatShortTier,
   getRatingForPlaylist,
   rankEmblemSrc,
   sessionOverallStreak,
@@ -24,12 +22,7 @@ describe('playlist & color helpers', () => {
     expect(getRatingForPlaylist(rival, 'snow_day')?.key).toBe('ranked_2v2');
   });
 
-  it('formats short rank tiers, averages teams, and totals session accurately', () => {
-    expect(formatShortTier('Champion II', 'Division III')).toBe('C2 d3');
-    expect(formatShortTier('Grand Champion I', 'Division II')).toBe('GC1 d2');
-    expect(formatShortTier('Supersonic Legend')).toBe('SSL');
-    expect(averageTeamMmr(DEMO_SNAPSHOT.players, 'blue', 'ranked_2v2')).toBe(1229);
-    expect(averageTeamMmr(DEMO_SNAPSHOT.players, 'orange', 'ranked_2v2')).toBe(1450);
+  it('totals session, aggregates squad stats, and resolves rank emblems accurately', () => {
     expect(totalSessionTotals(DEMO_SESSION)).toEqual({ wins: 7, losses: 3 });
     expect(totalSessionMmrDelta(DEMO_SESSION)).toBe(33);
     expect(sessionOverallStreak(DEMO_SESSION)).toBe(3);

@@ -8,9 +8,6 @@
 
 :root {
   color-scheme: dark;
-  --rl-bg: #070b12;
-  --rl-panel: rgba(11, 17, 28, 0.92);
-  --rl-border: rgba(148, 163, 184, 0.16);
 }
 
 html,
