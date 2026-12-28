@@ -29,6 +29,25 @@ pub struct OcrDetectResult {
     pub error: Option<String>,
 }
 
+impl OcrDetectResult {
+    fn err(
+        elapsed_ms: u64,
+        resized_image_width: usize,
+        resized_image_height: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            ok: false,
+            elapsed_ms,
+            texts: vec![],
+            resized_image_width,
+            resized_image_height,
+            engine: "rust_ort_paddle".into(),
+            error: Some(message.into()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaddleEngineStatus {
@@ -65,6 +84,23 @@ pub fn get_status() -> PaddleEngineStatus {
     status_cell().lock().unwrap().clone()
 }
 
+fn build_ort_session(
+    env: &Environment,
+    model_label: &str,
+    model_path: &Path,
+) -> Result<Session, String> {
+    Session::builder(env)
+        .map_err(|e| e.to_string())?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| e.to_string())?
+        .with_intra_threads(2)
+        .map_err(|e| e.to_string())?
+        .with_inter_threads(1)
+        .map_err(|e| e.to_string())?
+        .commit_from_file(model_path)
+        .map_err(|e| format!("Failed loading {model_label} model {}: {e}", model_path.display()))
+}
+
 pub fn init_engine(models_dir: &Path) -> Result<u64, String> {
     {
         let mut st = status_cell().lock().unwrap();
@@ -91,27 +127,8 @@ pub fn init_engine(models_dir: &Path) -> Result<u64, String> {
             .build()
             .map_err(|e| format!("Failed creating ORT environment: {e}"))?;
 
-        let det = Session::builder(&env)
-            .map_err(|e| e.to_string())?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| e.to_string())?
-            .with_intra_threads(2)
-            .map_err(|e| e.to_string())?
-            .with_inter_threads(1)
-            .map_err(|e| e.to_string())?
-            .commit_from_file(&det_path)
-            .map_err(|e| format!("Failed loading det model {}: {e}", det_path.display()))?;
-
-        let rec = Session::builder(&env)
-            .map_err(|e| e.to_string())?
-            .with_optimization_level(GraphOptimizationLevel::Level3)
-            .map_err(|e| e.to_string())?
-            .with_intra_threads(2)
-            .map_err(|e| e.to_string())?
-            .with_inter_threads(1)
-            .map_err(|e| e.to_string())?
-            .commit_from_file(&rec_path)
-            .map_err(|e| format!("Failed loading rec model {}: {e}", rec_path.display()))?;
+        let det = build_ort_session(&env, "det", &det_path)?;
+        let rec = build_ort_session(&env, "rec", &rec_path)?;
 
         Ok(PaddleEngine {
             _env: env,
@@ -323,40 +340,16 @@ fn group_boxes_by_row(lines: Vec<OcrTextBox>) -> Vec<OcrTextBox> {
 pub fn detect_rgba(rgba: &[u8], width: usize, height: usize) -> OcrDetectResult {
     let t0 = Instant::now();
     if width == 0 || height == 0 || rgba.len() < width * height * 4 {
-        return OcrDetectResult {
-            ok: false,
-            elapsed_ms: 0,
-            texts: vec![],
-            resized_image_width: width,
-            resized_image_height: height,
-            engine: "rust_ort_paddle".into(),
-            error: Some("Truncated or empty RGBA buffer".into()),
-        };
+        return OcrDetectResult::err(0, width, height, "Truncated or empty RGBA buffer");
     }
 
     let Some(cell) = ENGINE.get() else {
-        return OcrDetectResult {
-            ok: false,
-            elapsed_ms: 0,
-            texts: vec![],
-            resized_image_width: width,
-            resized_image_height: height,
-            engine: "rust_ort_paddle".into(),
-            error: Some("PaddleOCR still warming up".into()),
-        };
+        return OcrDetectResult::err(0, width, height, "PaddleOCR still warming up");
     };
 
     let mut guard = cell.lock().unwrap();
     let Some(engine) = guard.as_mut() else {
-        return OcrDetectResult {
-            ok: false,
-            elapsed_ms: 0,
-            texts: vec![],
-            resized_image_width: width,
-            resized_image_height: height,
-            engine: "rust_ort_paddle".into(),
-            error: Some("PaddleOCR unavailable".into()),
-        };
+        return OcrDetectResult::err(0, width, height, "PaddleOCR unavailable");
     };
 
     // 1. Resize to multiple of 32 for PP-OCRv4 DBNet detector
@@ -368,15 +361,12 @@ pub fn detect_rgba(rgba: &[u8], width: usize, height: usize) -> OcrDetectResult 
     let det_tensor = match Tensor::from_array(([1usize, 3, det_h, det_w], det_input_vec)) {
         Ok(t) => t,
         Err(e) => {
-            return OcrDetectResult {
-                ok: false,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                texts: vec![],
-                resized_image_width: det_w,
-                resized_image_height: det_h,
-                engine: "rust_ort_paddle".into(),
-                error: Some(e.to_string()),
-            };
+            return OcrDetectResult::err(
+                t0.elapsed().as_millis() as u64,
+                det_w,
+                det_h,
+                e.to_string(),
+            );
         }
     };
 
@@ -384,54 +374,42 @@ pub fn detect_rgba(rgba: &[u8], width: usize, height: usize) -> OcrDetectResult 
         let det_outputs = match engine.det.run(ort::inputs![det_tensor]) {
             Ok(o) => o,
             Err(e) => {
-                return OcrDetectResult {
-                    ok: false,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    texts: vec![],
-                    resized_image_width: det_w,
-                    resized_image_height: det_h,
-                    engine: "rust_ort_paddle".into(),
-                    error: Some(e.to_string()),
-                };
+                return OcrDetectResult::err(
+                    t0.elapsed().as_millis() as u64,
+                    det_w,
+                    det_h,
+                    e.to_string(),
+                );
             }
         };
         let (shape, prob_slice) = match det_outputs[0].try_extract_tensor::<f32>() {
             Ok(v) => v,
             Err(e) => {
-                return OcrDetectResult {
-                    ok: false,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    texts: vec![],
-                    resized_image_width: det_w,
-                    resized_image_height: det_h,
-                    engine: "rust_ort_paddle".into(),
-                    error: Some(e.to_string()),
-                };
+                return OcrDetectResult::err(
+                    t0.elapsed().as_millis() as u64,
+                    det_w,
+                    det_h,
+                    e.to_string(),
+                );
             }
         };
         if shape.len() < 4 {
-            return OcrDetectResult {
-                ok: false,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                texts: vec![],
-                resized_image_width: det_w,
-                resized_image_height: det_h,
-                engine: "rust_ort_paddle".into(),
-                error: Some(format!("Unexpected det output rank: {}", shape.len())),
-            };
+            return OcrDetectResult::err(
+                t0.elapsed().as_millis() as u64,
+                det_w,
+                det_h,
+                format!("Unexpected det output rank: {}", shape.len()),
+            );
         }
         let out_h = shape[2].max(0) as usize;
         let out_w = shape[3].max(0) as usize;
         if out_h == 0 || out_w == 0 || prob_slice.len() < out_h.saturating_mul(out_w) {
-            return OcrDetectResult {
-                ok: false,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                texts: vec![],
-                resized_image_width: det_w,
-                resized_image_height: det_h,
-                engine: "rust_ort_paddle".into(),
-                error: Some(format!("Invalid det output shape: {}x{}", out_w, out_h)),
-            };
+            return OcrDetectResult::err(
+                t0.elapsed().as_millis() as u64,
+                det_w,
+                det_h,
+                format!("Invalid det output shape: {}x{}", out_w, out_h),
+            );
         }
         extract_text_boxes(prob_slice, out_w, out_h, 0.03)
     };
@@ -514,5 +492,17 @@ mod tests {
         let res = detect_rgba(&[0u8; 4], 4, 4);
         assert!(!res.ok);
         assert!(res.error.is_some());
+    }
+
+    #[test]
+    fn ocr_detect_result_err_sets_expected_defaults() {
+        let res = OcrDetectResult::err(42, 320, 160, "test failure");
+        assert!(!res.ok);
+        assert_eq!(res.elapsed_ms, 42);
+        assert!(res.texts.is_empty());
+        assert_eq!(res.resized_image_width, 320);
+        assert_eq!(res.resized_image_height, 160);
+        assert_eq!(res.engine, "rust_ort_paddle");
+        assert_eq!(res.error.as_deref(), Some("test failure"));
     }
 }
