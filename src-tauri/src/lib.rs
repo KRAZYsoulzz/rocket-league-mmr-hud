@@ -400,6 +400,7 @@ fn window_minimize(app: AppHandle) {
 
 #[tauri::command]
 fn window_close(app: AppHandle, app_state: State<'_, AppState>) {
+    mmr::flush_all_stores();
     app_state.watcher.stop();
     input_hooks::stop_input_hooks();
     app.exit(0);
@@ -718,6 +719,7 @@ async fn updater_install(app: AppHandle, app_state: State<'_, AppState>) -> Resu
     };
     let was_watching = app_state.watcher.is_running();
     let last_monitor = app_state.watcher.current_monitor_index();
+    mmr::flush_all_stores();
     app_state.watcher.stop();
     input_hooks::stop_input_hooks();
     if let Err(e) = update.install(bytes) {
@@ -1031,6 +1033,7 @@ pub fn run() {
                 let app_for_ev = handle.clone();
                 main_win.on_window_event(move |ev| match ev {
                     tauri::WindowEvent::CloseRequested { .. } => {
+                        mmr::flush_all_stores();
                         let st_handle = app_for_ev.state::<AppState>();
                         st_handle.watcher.stop();
                         input_hooks::stop_input_hooks();

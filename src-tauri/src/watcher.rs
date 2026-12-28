@@ -429,6 +429,7 @@ impl WatcherController {
                     let mut last_rl_state: Option<bool> = None;
                     let mut last_attached_mon_id: Option<i64> = None;
                     let mut pending_result_votes: Option<(bool, u8)> = None;
+                    let mut last_local_identity: Option<(String, String)> = None;
 
                     while running.load(Ordering::Relaxed) {
                         let is_manual = manual.swap(false, Ordering::SeqCst);
@@ -442,11 +443,11 @@ impl WatcherController {
                         if last_log_sync.elapsed() >= Duration::from_secs(4) {
                             last_log_sync = Instant::now();
                             let log_info = read_current_launch_log();
-                            if let (Some(ref name), Some(ref pid)) =
-                                (&log_info.local_player_name, &log_info.local_primary_id)
-                            {
-                                remember_player_identity(name, pid);
-                            }
+                            remember_local_identity_if_changed(
+                                &mut last_local_identity,
+                                log_info.local_player_name.as_deref(),
+                                log_info.local_primary_id.as_deref(),
+                            );
                             let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                             cfg.local_log = log_info;
                         }
@@ -969,8 +970,45 @@ fn try_record_stats_match_outcome(
     }
 }
 
+fn remember_local_identity_if_changed(
+    last_identity: &mut Option<(String, String)>,
+    name: Option<&str>,
+    primary_id: Option<&str>,
+) -> bool {
+    if let (Some(name), Some(pid)) = (name, primary_id) {
+        let changed = match last_identity {
+            Some((prev_name, prev_pid)) => prev_name != name || prev_pid != pid,
+            None => true,
+        };
+        if changed {
+            remember_player_identity(name, pid);
+            *last_identity = Some((name.to_string(), pid.to_string()));
+            return true;
+        }
+    }
+    false
+}
+
 fn process_stats_update_state(
     app: &AppHandle,
+    config: &Arc<Mutex<WatcherConfig>>,
+    session: &Arc<Mutex<SessionState>>,
+    stats_in_match: &Arc<AtomicBool>,
+    monitor_index: &Arc<AtomicI32>,
+    state: LiveMatchState,
+) {
+    process_stats_update_state_inner(
+        Some(app),
+        config,
+        session,
+        stats_in_match,
+        monitor_index,
+        state,
+    );
+}
+
+fn process_stats_update_state_inner(
+    app: Option<&AppHandle>,
     config: &Arc<Mutex<WatcherConfig>>,
     session: &Arc<Mutex<SessionState>>,
     stats_in_match: &Arc<AtomicBool>,
@@ -985,13 +1023,8 @@ fn process_stats_update_state(
 
     stats_in_match.store(true, Ordering::SeqCst);
 
-    // Filter out AI bots and record verified identities
+    // Filter out AI bots (identities are recorded only when lobby_sig or active_match_guid changes)
     let humans: Vec<_> = state.players.iter().filter(|p| !p.is_bot).collect();
-    for p in &humans {
-        let (_tag, clean) = split_clan_tag(&p.name);
-        remember_player_identity(&clean, &p.primary_id);
-        remember_player_identity(&p.name, &p.primary_id);
-    }
 
     // Determine which TeamNum is the local player's team (left wing)
     let my_team_num = {
@@ -1069,13 +1102,14 @@ fn process_stats_update_state(
         // Auto-calibrate HUD scale ONCE when first installed/uncalibrated so a weird arena or
         // loading screen can NEVER overwrite a good calibration on game #5. Users can press F9
         // anytime (or click Auto-Detect in Settings) to realign on demand.
-        let should_calibrate_hud = !cfg.hud_scale_auto_done
+        let should_calibrate_hud = app.is_some()
+            && !cfg.hud_scale_auto_done
             && state.time_seconds > 0
             && !state.is_replay
             && cfg.hud_scale_calibrated_guid.as_deref() != Some(guid_key.as_str());
         if should_calibrate_hud {
             cfg.hud_scale_calibrated_guid = Some(guid_key.clone());
-            let app_c = app.clone();
+            let app_c = app.expect("checked app.is_some()").clone();
             let cfg_c = config.clone();
             let mon_idx = monitor_index.load(Ordering::Relaxed);
             std::thread::Builder::new()
@@ -1228,17 +1262,19 @@ fn process_stats_update_state(
 
         if !sig_changed && !colors_changed {
             drop(cfg);
-            if let Some(bm) = boost_to_emit {
+            if let (Some(app), Some(bm)) = (app, boost_to_emit) {
                 let _ = app.emit("rl:boost-update", json!({ "players": bm }));
             }
             if state.has_winner {
-                try_record_stats_match_outcome(
-                    app,
-                    config,
-                    session,
-                    None,
-                    state.winner_name.as_deref(),
-                );
+                if let Some(app) = app {
+                    try_record_stats_match_outcome(
+                        app,
+                        config,
+                        session,
+                        None,
+                        state.winner_name.as_deref(),
+                    );
+                }
             }
             return;
         }
@@ -1250,18 +1286,20 @@ fn process_stats_update_state(
                 snap.scanned_at_ms = now;
                 let updated = snap.clone();
                 drop(cfg);
-                if let Some(bm) = boost_to_emit {
-                    let _ = app.emit("rl:boost-update", json!({ "players": bm }));
-                }
-                let _ = app.emit("rl:scoreboard-update", &updated);
-                if state.has_winner {
-                    try_record_stats_match_outcome(
-                        app,
-                        config,
-                        session,
-                        None,
-                        state.winner_name.as_deref(),
-                    );
+                if let Some(app) = app {
+                    if let Some(bm) = boost_to_emit {
+                        let _ = app.emit("rl:boost-update", json!({ "players": bm }));
+                    }
+                    let _ = app.emit("rl:scoreboard-update", &updated);
+                    if state.has_winner {
+                        try_record_stats_match_outcome(
+                            app,
+                            config,
+                            session,
+                            None,
+                            state.winner_name.as_deref(),
+                        );
+                    }
                 }
             }
             return;
@@ -1286,11 +1324,22 @@ fn process_stats_update_state(
         (true, opts, existing, match_changed, boost_emit_later)
     };
 
-    if let Some(bm) = boost_emit_later {
+    // Lobby signature or match GUID changed: record verified human identities once per lobby change
+    for p in &humans {
+        let (_tag, clean) = split_clan_tag(&p.name);
+        remember_player_identity(&clean, &p.primary_id);
+        if clean != p.name {
+            remember_player_identity(&p.name, &p.primary_id);
+        }
+    }
+
+    if let (Some(app), Some(bm)) = (app, boost_emit_later) {
         let _ = app.emit("rl:boost-update", json!({ "players": bm }));
     }
     if state.has_winner {
-        try_record_stats_match_outcome(app, config, session, None, state.winner_name.as_deref());
+        if let Some(app) = app {
+            try_record_stats_match_outcome(app, config, session, None, state.winner_name.as_deref());
+        }
     }
 
     if !need_lookup || humans.is_empty() {
@@ -1391,7 +1440,9 @@ fn process_stats_update_state(
         let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.last_snapshot = Some(snapshot.clone());
     }
-    let _ = app.emit("rl:scoreboard-update", &snapshot);
+    if let Some(app) = app {
+        let _ = app.emit("rl:scoreboard-update", &snapshot);
+    }
 
     if missing_count == 0 {
         return;
@@ -1485,10 +1536,14 @@ fn process_stats_update_state(
     if let Some(r) = local_rating {
         let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
         if update_session_playlist_mmr(&mut sess, resolved_playlist, r, None, None) {
-            let _ = app.emit("rl:session-update", sess.clone());
+            if let Some(app) = app {
+                let _ = app.emit("rl:session-update", sess.clone());
+            }
         }
     }
-    let _ = app.emit("rl:scoreboard-update", &snapshot);
+    if let Some(app) = app {
+        let _ = app.emit("rl:scoreboard-update", &snapshot);
+    }
 }
 
 fn emit_and_merge_ocr_scoreboard(
@@ -1631,4 +1686,217 @@ fn emit_and_merge_ocr_scoreboard(
         cfg.last_snapshot = Some(snapshot.clone());
     }
     let _ = app.emit("rl:scoreboard-update", &snapshot);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stats_api::{StatsPlayerInfo, StatsTeamInfo};
+
+    fn make_live_state(match_guid: &str, players: Vec<StatsPlayerInfo>, blue_score: i32) -> LiveMatchState {
+        LiveMatchState {
+            match_guid: match_guid.to_string(),
+            playlist_id: 11,
+            playlist: PlaylistKey::Ranked2v2,
+            arena: "DFH Stadium".to_string(),
+            is_online: true,
+            is_replay: false,
+            is_overtime: false,
+            has_winner: false,
+            winner_name: None,
+            time_seconds: 240,
+            target_shortcut: Some(0),
+            teams: [
+                StatsTeamInfo {
+                    team_num: 0,
+                    name: "BLUE".into(),
+                    score: blue_score,
+                    color_primary: Some("#29C5FF".into()),
+                    color_secondary: None,
+                },
+                StatsTeamInfo {
+                    team_num: 1,
+                    name: "ORANGE".into(),
+                    score: 0,
+                    color_primary: Some("#FF7A1A".into()),
+                    color_secondary: None,
+                },
+            ],
+            players,
+        }
+    }
+
+    fn make_player(name: &str, pid: &str, team_num: u8, shortcut: u8, is_bot: bool) -> StatsPlayerInfo {
+        StatsPlayerInfo {
+            name: name.to_string(),
+            primary_id: pid.to_string(),
+            platform: Some("steam".into()),
+            team_num,
+            shortcut,
+            is_bot,
+            score: 100,
+            goals: 0,
+            assists: 0,
+            saves: 0,
+            shots: 1,
+            demos: 0,
+            touches: 5,
+            boost: Some(50),
+            boosting: false,
+            demolished: false,
+        }
+    }
+
+    fn spawn_mock_watcher_mmr_server(expected_requests: usize) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock watcher server");
+        let addr = listener.local_addr().expect("local_addr");
+        let body = r#"{"playlists":[{"id":11,"mmr":1350,"tier":18,"division":1}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let handle = std::thread::spawn(move || {
+            for _ in 0..expected_requests {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn process_stats_update_state_30_unchanged_ticks_zero_known_players_locks() {
+        let _guard = crate::mmr::TEST_STORE_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::mmr::flush_all_stores();
+        crate::mmr::clear_cache();
+        crate::mmr::reset_test_counters();
+
+        let (base_url, server_handle) = spawn_mock_watcher_mmr_server(5);
+
+        let mut cfg_init = WatcherConfig::default();
+        cfg_init.mmr_api_base = Some(base_url);
+        cfg_init.hud_scale_auto_done = true;
+        let config = Arc::new(Mutex::new(cfg_init));
+        let session = Arc::new(Mutex::new(SessionState::default()));
+        let stats_in_match = Arc::new(AtomicBool::new(false));
+        let monitor_index = Arc::new(AtomicI32::new(0));
+
+        let players = vec![
+            make_player("[RL] Alpha", "Steam|76561198000010001|0", 0, 0, false),
+            make_player("Bravo", "Steam|76561198000010002|0", 0, 1, false),
+            make_player("Charlie", "Steam|76561198000010003|0", 1, 2, false),
+            make_player("Delta", "Steam|76561198000010004|0", 1, 3, false),
+            make_player("Bot1", "Bot|0|0", 1, 4, true),
+        ];
+        let state = make_live_state("MATCH-GUID-001", players.clone(), 0);
+
+        // Initial lobby tick should acquire KNOWN_PLAYERS lock to record identities
+        process_stats_update_state_inner(
+            None,
+            &config,
+            &session,
+            &stats_in_match,
+            &monitor_index,
+            state.clone(),
+        );
+        assert!(
+            crate::mmr::known_players_lock_count() > 0,
+            "Initial lobby tick should record player identities"
+        );
+
+        // Next 30 ticks with unchanged lobby (including score change on tick 15) must perform ZERO KNOWN_PLAYERS locks
+        crate::mmr::reset_test_counters();
+        for tick in 0..30 {
+            let mut tick_state = state.clone();
+            if tick >= 15 {
+                tick_state.teams[0].score = 1;
+            }
+            process_stats_update_state_inner(
+                None,
+                &config,
+                &session,
+                &stats_in_match,
+                &monitor_index,
+                tick_state,
+            );
+        }
+        assert_eq!(
+            crate::mmr::known_players_lock_count(),
+            0,
+            "30 unchanged UpdateState ticks must produce zero KNOWN_PLAYERS lock acquisitions"
+        );
+
+        // When lobby changes (new player joins), KNOWN_PLAYERS lock is acquired again
+        let mut changed_players = players;
+        changed_players.push(make_player(
+            "Echo",
+            "Steam|76561198000010005|0",
+            0,
+            5,
+            false,
+        ));
+        let changed_state = make_live_state("MATCH-GUID-001", changed_players, 1);
+        process_stats_update_state_inner(
+            None,
+            &config,
+            &session,
+            &stats_in_match,
+            &monitor_index,
+            changed_state,
+        );
+        assert!(
+            crate::mmr::known_players_lock_count() > 0,
+            "Lobby change should trigger identity recording"
+        );
+
+        let _ = server_handle.join();
+        crate::mmr::flush_all_stores();
+    }
+
+    #[test]
+    fn local_identity_gating_only_locks_when_identity_changes() {
+        let _guard = crate::mmr::TEST_STORE_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::mmr::flush_all_stores();
+        crate::mmr::reset_test_counters();
+
+        let mut last_identity: Option<(String, String)> = None;
+        assert!(remember_local_identity_if_changed(
+            &mut last_identity,
+            Some("LocalPlayer"),
+            Some("Steam|76561198000020001|0"),
+        ));
+        assert_eq!(crate::mmr::known_players_lock_count(), 1);
+
+        // Repeated 4s sync ticks with unchanged identity must not lock KNOWN_PLAYERS
+        for _ in 0..10 {
+            assert!(!remember_local_identity_if_changed(
+                &mut last_identity,
+                Some("LocalPlayer"),
+                Some("Steam|76561198000020001|0"),
+            ));
+        }
+        assert_eq!(crate::mmr::known_players_lock_count(), 1);
+
+        // Changed display name triggers update
+        assert!(remember_local_identity_if_changed(
+            &mut last_identity,
+            Some("LocalPlayerRenamed"),
+            Some("Steam|76561198000020001|0"),
+        ));
+        assert_eq!(crate::mmr::known_players_lock_count(), 2);
+
+        crate::mmr::flush_all_stores();
+    }
 }

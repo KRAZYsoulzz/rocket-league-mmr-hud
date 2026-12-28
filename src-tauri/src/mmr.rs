@@ -6,12 +6,20 @@ use crate::storage::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MMR_API_BASE: &str = "https://mmr.kmdw.dev";
 const DEFAULT_CACHE_TTL_SECS: u64 = 10 * 60;
 const NEGATIVE_CACHE_TTL_SECS: u64 = 90;
+const MAX_CACHE_ENTRIES: usize = 500;
+const MAX_PEAKS_ENTRIES: usize = 2000;
+const MAX_KNOWN_PLAYERS_ENTRIES: usize = 2000;
+const EVICT_SLACK: usize = 64;
+const STORE_FLUSH_DEBOUNCE: Duration = Duration::from_millis(600);
+const STORE_FLUSH_POLL: Duration = Duration::from_millis(100);
 
 const RANK_NAMES: [&str; 23] = [
     "Unranked",
@@ -78,10 +86,141 @@ pub struct LookupOptions {
     pub rapidapi_key: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum StoreKind {
+    Cache,
+    Peaks,
+    KnownPlayers,
+}
+
+#[derive(Default)]
+struct DirtyStoreState {
+    cache_dirty: bool,
+    peaks_dirty: bool,
+    known_players_dirty: bool,
+    deadline: Option<Instant>,
+}
+
+struct RecencyMap<V> {
+    entries: HashMap<String, V>,
+    recency: HashMap<String, u64>,
+    clock: u64,
+}
+
+impl<V: Clone> RecencyMap<V> {
+    fn from_entries(entries: HashMap<String, V>, cap: usize) -> Self {
+        let mut keys: Vec<String> = entries.keys().cloned().collect();
+        keys.sort();
+        let mut recency = HashMap::with_capacity(entries.len());
+        let mut clock = 0u64;
+        for key in keys {
+            clock += 1;
+            recency.insert(key, clock);
+        }
+        let mut map = Self {
+            entries,
+            recency,
+            clock,
+        };
+        map.evict_to_cap(cap);
+        map
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn touch(&mut self, key: &str) {
+        let tick = self.next_tick();
+        if let Some(slot) = self.recency.get_mut(key) {
+            *slot = tick;
+        } else {
+            self.recency.insert(key.to_string(), tick);
+        }
+    }
+
+    fn get_and_touch(&mut self, key: &str) -> Option<&V> {
+        if self.entries.contains_key(key) {
+            self.touch(key);
+            self.entries.get(key)
+        } else {
+            None
+        }
+    }
+
+    fn get_mut_or_insert_default(&mut self, key: String) -> &mut V
+    where
+        V: Default,
+    {
+        let tick = self.next_tick();
+        self.recency.insert(key.clone(), tick);
+        self.entries.entry(key).or_default()
+    }
+
+    fn insert(&mut self, key: String, val: V, cap: usize) {
+        let tick = self.next_tick();
+        self.recency.insert(key.clone(), tick);
+        self.entries.insert(key, val);
+        if self.entries.len() > cap + EVICT_SLACK {
+            self.evict_to_cap(cap);
+        }
+    }
+
+    fn evict_to_cap(&mut self, cap: usize) {
+        if self.entries.len() <= cap {
+            return;
+        }
+        let excess = self.entries.len() - cap;
+        let mut items: Vec<(String, u64)> = self
+            .entries
+            .keys()
+            .map(|k| (k.clone(), self.recency.get(k).copied().unwrap_or(0)))
+            .collect();
+        items.select_nth_unstable_by_key(excess - 1, |(_, seq)| *seq);
+        for (key, _) in &items[..excess] {
+            self.entries.remove(key);
+            self.recency.remove(key);
+        }
+    }
+
+    fn snapshot_bounded(&mut self, cap: usize) -> HashMap<String, V> {
+        self.evict_to_cap(cap);
+        self.entries.clone()
+    }
+}
+
 static CACHE: OnceLock<Mutex<HashMap<String, PlayerMmrRecord>>> = OnceLock::new();
-static PEAKS: OnceLock<Mutex<HashMap<String, HashMap<String, i32>>>> = OnceLock::new();
-static KNOWN_PLAYERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static PEAKS: OnceLock<Mutex<RecencyMap<HashMap<String, i32>>>> = OnceLock::new();
+static KNOWN_PLAYERS: OnceLock<Mutex<RecencyMap<String>>> = OnceLock::new();
+static DIRTY_STORES: OnceLock<Mutex<DirtyStoreState>> = OnceLock::new();
+static STORE_FLUSHER_STARTED: OnceLock<()> = OnceLock::new();
+static STORE_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+#[cfg(test)]
+pub(crate) static TEST_STORE_MUTEX: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static KNOWN_PLAYERS_LOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static CACHE_DISK_WRITE_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static PEAKS_DISK_WRITE_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static KNOWN_PLAYERS_DISK_WRITE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn known_players_lock_count() -> usize {
+    KNOWN_PLAYERS_LOCK_COUNT.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_test_counters() {
+    KNOWN_PLAYERS_LOCK_COUNT.store(0, Ordering::SeqCst);
+    CACHE_DISK_WRITE_COUNT.store(0, Ordering::SeqCst);
+    PEAKS_DISK_WRITE_COUNT.store(0, Ordering::SeqCst);
+    KNOWN_PLAYERS_DISK_WRITE_COUNT.store(0, Ordering::SeqCst);
+}
 
 fn http_agent() -> &'static ureq::Agent {
     HTTP_AGENT.get_or_init(|| {
@@ -100,49 +239,184 @@ fn now_sec() -> u64 {
         .unwrap_or(0)
 }
 
+fn dirty_stores() -> &'static Mutex<DirtyStoreState> {
+    DIRTY_STORES.get_or_init(|| Mutex::new(DirtyStoreState::default()))
+}
+
+fn store_io_lock() -> &'static Mutex<()> {
+    STORE_IO_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn prune_and_evict_cache(map: &mut HashMap<String, PlayerMmrRecord>, now: u64) {
+    map.retain(|_, rec| {
+        let ttl = if rec.status == "ok" {
+            DEFAULT_CACHE_TTL_SECS
+        } else {
+            NEGATIVE_CACHE_TTL_SECS
+        };
+        now.saturating_sub(rec.fetched_at_sec) < ttl
+    });
+    if map.len() > MAX_CACHE_ENTRIES {
+        let excess = map.len() - MAX_CACHE_ENTRIES;
+        let mut items: Vec<(String, u64)> = map
+            .iter()
+            .map(|(k, rec)| (k.clone(), rec.fetched_at_sec))
+            .collect();
+        items.select_nth_unstable_by_key(excess - 1, |(_, ts)| *ts);
+        for (key, _) in &items[..excess] {
+            map.remove(key);
+        }
+    }
+}
+
 fn cache_map() -> &'static Mutex<HashMap<String, PlayerMmrRecord>> {
     CACHE.get_or_init(|| {
-        let loaded = read_json_file(&mmr_cache_file())
+        let mut loaded = read_json_file(&mmr_cache_file())
             .and_then(|v| serde_json::from_value::<HashMap<String, PlayerMmrRecord>>(v).ok())
             .unwrap_or_default();
+        prune_and_evict_cache(&mut loaded, now_sec());
         Mutex::new(loaded)
     })
 }
 
-fn peaks_map() -> &'static Mutex<HashMap<String, HashMap<String, i32>>> {
+fn peaks_map() -> &'static Mutex<RecencyMap<HashMap<String, i32>>> {
     PEAKS.get_or_init(|| {
         let loaded = read_json_file(&player_peaks_file())
             .and_then(|v| serde_json::from_value::<HashMap<String, HashMap<String, i32>>>(v).ok())
             .unwrap_or_default();
-        Mutex::new(loaded)
+        Mutex::new(RecencyMap::from_entries(loaded, MAX_PEAKS_ENTRIES))
     })
 }
 
-fn known_players_map() -> &'static Mutex<HashMap<String, String>> {
+fn known_players_map() -> &'static Mutex<RecencyMap<String>> {
     KNOWN_PLAYERS.get_or_init(|| {
         let loaded = read_json_file(&known_players_file())
             .and_then(|v| serde_json::from_value::<HashMap<String, String>>(v).ok())
             .unwrap_or_default();
-        Mutex::new(loaded)
+        Mutex::new(RecencyMap::from_entries(loaded, MAX_KNOWN_PLAYERS_ENTRIES))
     })
 }
 
-fn persist_cache(map: &HashMap<String, PlayerMmrRecord>) {
-    if let Ok(val) = serde_json::to_value(map) {
-        let _ = write_json_atomic(&mmr_cache_file(), &val);
+fn flush_cache_store() {
+    let _io = store_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = {
+        let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+        prune_and_evict_cache(&mut guard, now_sec());
+        guard.clone()
+    };
+    let _ = write_json_atomic(&mmr_cache_file(), &snapshot);
+    #[cfg(test)]
+    CACHE_DISK_WRITE_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+fn flush_peaks_store() {
+    let _io = store_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = {
+        let mut guard = peaks_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard.snapshot_bounded(MAX_PEAKS_ENTRIES)
+    };
+    let _ = write_json_atomic(&player_peaks_file(), &snapshot);
+    #[cfg(test)]
+    PEAKS_DISK_WRITE_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+fn flush_known_players_store() {
+    let _io = store_io_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = {
+        let mut guard = known_players_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard.snapshot_bounded(MAX_KNOWN_PLAYERS_ENTRIES)
+    };
+    let _ = write_json_atomic(&known_players_file(), &snapshot);
+    #[cfg(test)]
+    KNOWN_PLAYERS_DISK_WRITE_COUNT.fetch_add(1, Ordering::SeqCst);
+}
+
+fn mark_store_dirty(kind: StoreKind) {
+    {
+        let mut dirty = dirty_stores().lock().unwrap_or_else(|e| e.into_inner());
+        match kind {
+            StoreKind::Cache => dirty.cache_dirty = true,
+            StoreKind::Peaks => dirty.peaks_dirty = true,
+            StoreKind::KnownPlayers => dirty.known_players_dirty = true,
+        }
+        dirty.deadline = Some(Instant::now() + STORE_FLUSH_DEBOUNCE);
+    }
+    STORE_FLUSHER_STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("mmr-store-flusher".into())
+            .spawn(|| loop {
+                std::thread::sleep(STORE_FLUSH_POLL);
+                let (flush_cache, flush_peaks, flush_known) = {
+                    let mut dirty = dirty_stores().lock().unwrap_or_else(|e| e.into_inner());
+                    if dirty.deadline.is_some_and(|ts| Instant::now() >= ts) {
+                        let flags = (
+                            dirty.cache_dirty,
+                            dirty.peaks_dirty,
+                            dirty.known_players_dirty,
+                        );
+                        dirty.cache_dirty = false;
+                        dirty.peaks_dirty = false;
+                        dirty.known_players_dirty = false;
+                        dirty.deadline = None;
+                        flags
+                    } else {
+                        (false, false, false)
+                    }
+                };
+                if flush_cache {
+                    flush_cache_store();
+                }
+                if flush_peaks {
+                    flush_peaks_store();
+                }
+                if flush_known {
+                    flush_known_players_store();
+                }
+            })
+            .ok();
+    });
+}
+
+/// Synchronously flushes any dirty MMR stores (`mmr-cache.json`, `player-peaks.json`,
+/// `known-players.json`) to disk and waits for any in-flight background flush to finish.
+pub fn flush_all_stores() {
+    let (flush_cache, flush_peaks, flush_known) = {
+        let mut dirty = dirty_stores().lock().unwrap_or_else(|e| e.into_inner());
+        let flags = (
+            dirty.cache_dirty,
+            dirty.peaks_dirty,
+            dirty.known_players_dirty,
+        );
+        dirty.cache_dirty = false;
+        dirty.peaks_dirty = false;
+        dirty.known_players_dirty = false;
+        dirty.deadline = None;
+        flags
+    };
+    if flush_cache {
+        flush_cache_store();
+    }
+    if flush_peaks {
+        flush_peaks_store();
+    }
+    if flush_known {
+        flush_known_players_store();
+    }
+    if !flush_cache && !flush_peaks && !flush_known {
+        // Ensure any in-flight background flush completes before process exit
+        let _io = store_io_lock().lock().unwrap_or_else(|e| e.into_inner());
     }
 }
 
-fn persist_peaks(map: &HashMap<String, HashMap<String, i32>>) {
-    if let Ok(val) = serde_json::to_value(map) {
-        let _ = write_json_atomic(&player_peaks_file(), &val);
+fn insert_cache_record(ckey: String, rec: PlayerMmrRecord) {
+    {
+        let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(ckey, rec);
+        if guard.len() > MAX_CACHE_ENTRIES + EVICT_SLACK {
+            prune_and_evict_cache(&mut guard, now_sec());
+        }
     }
-}
-
-fn persist_known_players(map: &HashMap<String, String>) {
-    if let Ok(val) = serde_json::to_value(map) {
-        let _ = write_json_atomic(&known_players_file(), &val);
-    }
+    mark_store_dirty(StoreKind::Cache);
 }
 
 /// Remember a verified `(display_name -> PrimaryId)` mapping from live StatsAPI or Launch.log
@@ -154,20 +428,29 @@ pub fn remember_player_identity(name: &str, primary_id: &str) {
         return;
     }
     let key = clean_name.to_ascii_lowercase();
-    let mut guard = known_players_map().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.get(&key).map(String::as_str) != Some(clean_pid) {
-        guard.insert(key, clean_pid.to_string());
-        persist_known_players(&guard);
+    let changed = {
+        #[cfg(test)]
+        KNOWN_PLAYERS_LOCK_COUNT.fetch_add(1, Ordering::SeqCst);
+        let mut guard = known_players_map().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.entries.get(&key).map(String::as_str) != Some(clean_pid) {
+            guard.insert(key, clean_pid.to_string(), MAX_KNOWN_PLAYERS_ENTRIES);
+            true
+        } else {
+            guard.touch(&key);
+            false
+        }
+    };
+    if changed {
+        mark_store_dirty(StoreKind::KnownPlayers);
     }
 }
 
 pub fn lookup_known_primary_id(name: &str) -> Option<String> {
     let key = name.trim().to_ascii_lowercase();
-    known_players_map()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
+    #[cfg(test)]
+    KNOWN_PLAYERS_LOCK_COUNT.fetch_add(1, Ordering::SeqCst);
+    let mut guard = known_players_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.get_and_touch(&key).cloned()
 }
 
 fn encode_uri_component(input: &str) -> String {
@@ -412,31 +695,38 @@ fn apply_and_persist_peaks(player_key: &str, playlists: &mut [PlaylistRating]) {
         return;
     }
     let pk_key = player_key.to_ascii_lowercase();
-    let mut guard = peaks_map().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = guard.entry(pk_key).or_default();
-    let mut dirty = false;
+    let dirty = {
+        let mut guard = peaks_map().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get_mut_or_insert_default(pk_key);
+        let mut dirty = false;
 
-    for pl in playlists.iter_mut() {
-        let pkey = crate::session::playlist_id_key(pl.key).to_string();
-        let candidate = pl.peak_rating.unwrap_or(pl.rating).max(pl.rating);
-        let stored = entry.get(&pkey).copied().unwrap_or(0);
-        let best = stored.max(candidate);
-        if best > stored {
-            entry.insert(pkey, best);
-            dirty = true;
-        }
-        if pl.peak_rating.is_none() {
-            pl.peak_rating = Some(best);
-            pl.peak_source = Some("observed".into());
-        } else if let Some(existing_peak) = pl.peak_rating {
-            if best > existing_peak {
+        for pl in playlists.iter_mut() {
+            let pkey = crate::session::playlist_id_key(pl.key).to_string();
+            let candidate = pl.peak_rating.unwrap_or(pl.rating).max(pl.rating);
+            let stored = entry.get(&pkey).copied().unwrap_or(0);
+            let best = stored.max(candidate);
+            if best > stored {
+                entry.insert(pkey, best);
+                dirty = true;
+            }
+            if pl.peak_rating.is_none() {
                 pl.peak_rating = Some(best);
+                pl.peak_source = Some("observed".into());
+            } else if let Some(existing_peak) = pl.peak_rating {
+                if best > existing_peak {
+                    pl.peak_rating = Some(best);
+                }
             }
         }
-    }
+
+        if dirty && guard.entries.len() > MAX_PEAKS_ENTRIES + EVICT_SLACK {
+            guard.evict_to_cap(MAX_PEAKS_ENTRIES);
+        }
+        dirty
+    };
 
     if dirty {
-        persist_peaks(&guard);
+        mark_store_dirty(StoreKind::Peaks);
     }
 }
 
@@ -769,9 +1059,7 @@ pub fn lookup_player_mmr_with_id(
                     fetched_at_sec: now_sec(),
                     from_cache: false,
                 };
-                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(ckey, rec.clone());
-                persist_cache(&guard);
+                insert_cache_record(ckey, rec.clone());
                 return rec;
             }
             Err((st, err)) => {
@@ -788,9 +1076,7 @@ pub fn lookup_player_mmr_with_id(
                         fetched_at_sec: now_sec(),
                         from_cache: false,
                     };
-                    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                    guard.insert(ckey, rec.clone());
-                    persist_cache(&guard);
+                    insert_cache_record(ckey, rec.clone());
                     return rec;
                 }
             }
@@ -817,9 +1103,7 @@ pub fn lookup_player_mmr_with_id(
                     fetched_at_sec: now_sec(),
                     from_cache: false,
                 };
-                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(ckey, rec.clone());
-                persist_cache(&guard);
+                insert_cache_record(ckey, rec.clone());
                 return rec;
             }
             Err((st, err)) => {
@@ -834,9 +1118,7 @@ pub fn lookup_player_mmr_with_id(
                     fetched_at_sec: now_sec(),
                     from_cache: false,
                 };
-                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(ckey, rec.clone());
-                persist_cache(&guard);
+                insert_cache_record(ckey, rec.clone());
                 return rec;
             }
         }
@@ -857,16 +1139,23 @@ pub fn lookup_player_mmr_with_id(
         fetched_at_sec: now_sec(),
         from_cache: false,
     };
-    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(ckey, rec.clone());
-    persist_cache(&guard);
+    insert_cache_record(ckey, rec.clone());
     rec
 }
 
 pub fn clear_cache() {
-    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-    guard.clear();
-    persist_cache(&guard);
+    {
+        let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+    {
+        let mut dirty = dirty_stores().lock().unwrap_or_else(|e| e.into_inner());
+        dirty.cache_dirty = false;
+        if !dirty.peaks_dirty && !dirty.known_players_dirty {
+            dirty.deadline = None;
+        }
+    }
+    flush_cache_store();
 }
 
 #[cfg(test)]
@@ -1000,6 +1289,398 @@ mod tests {
         assert_eq!(
             vanity.primary_id.as_deref(),
             Some("Steam|76561198025202947|0")
+        );
+    }
+
+    fn sample_record(name: &str, status: &str, fetched_at_sec: u64) -> PlayerMmrRecord {
+        PlayerMmrRecord {
+            lookup_name: name.to_string(),
+            primary_id: Some(format!("Steam|{name}|0")),
+            platform: Some("steam".into()),
+            status: status.to_string(),
+            error: None,
+            provider: Some("psynet_live".into()),
+            playlists: vec![],
+            fetched_at_sec,
+            from_cache: false,
+        }
+    }
+
+    fn spawn_mock_mmr_server(expected_requests: usize) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().expect("local_addr");
+        let body = r#"{"playlists":[{"id":11,"mmr":1420,"tier":18,"division":2}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let handle = std::thread::spawn(move || {
+            for _ in 0..expected_requests {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn concurrent_8_player_lookup_coalesces_dirty_writes_in_debounce_window() {
+        let _guard = TEST_STORE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        flush_all_stores();
+        clear_cache();
+        {
+            let mut p = peaks_map().lock().unwrap_or_else(|e| e.into_inner());
+            p.entries.clear();
+            p.recency.clear();
+            let mut k = known_players_map().lock().unwrap_or_else(|e| e.into_inner());
+            k.entries.clear();
+            k.recency.clear();
+        }
+        flush_all_stores();
+        reset_test_counters();
+
+        let (base_url, server_handle) = spawn_mock_mmr_server(8);
+        let opts = LookupOptions {
+            mmr_api_base: Some(base_url),
+            rapidapi_key: None,
+        };
+
+        let results: Vec<PlayerMmrRecord> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let opts_ref = &opts;
+                    s.spawn(move || {
+                        let name = format!("BurstPlayer{i}");
+                        let pid = format!("Steam|7656119800000010{i}|0");
+                        lookup_player_mmr_with_id(&name, Some(&pid), Some("steam"), opts_ref, true)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let _ = server_handle.join();
+
+        assert_eq!(results.len(), 8);
+        assert!(results.iter().all(|r| r.status == "ok"));
+
+        // Immediately after burst: writes are debounced, not performed inside mutex guards
+        assert_eq!(CACHE_DISK_WRITE_COUNT.load(Ordering::SeqCst), 0);
+        assert_eq!(PEAKS_DISK_WRITE_COUNT.load(Ordering::SeqCst), 0);
+        assert_eq!(KNOWN_PLAYERS_DISK_WRITE_COUNT.load(Ordering::SeqCst), 0);
+
+        // Wait for the background flusher to fire after the debounce window
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(3) {
+            if CACHE_DISK_WRITE_COUNT.load(Ordering::SeqCst) >= 1
+                && PEAKS_DISK_WRITE_COUNT.load(Ordering::SeqCst) >= 1
+                && KNOWN_PLAYERS_DISK_WRITE_COUNT.load(Ordering::SeqCst) >= 1
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Sleep briefly to ensure no duplicate flushes occur
+        std::thread::sleep(Duration::from_millis(250));
+
+        assert_eq!(
+            CACHE_DISK_WRITE_COUNT.load(Ordering::SeqCst),
+            1,
+            "Expected at most 1 cache write for 8 concurrent lookups"
+        );
+        assert_eq!(
+            PEAKS_DISK_WRITE_COUNT.load(Ordering::SeqCst),
+            1,
+            "Expected at most 1 peaks write for 8 concurrent lookups"
+        );
+        assert_eq!(
+            KNOWN_PLAYERS_DISK_WRITE_COUNT.load(Ordering::SeqCst),
+            1,
+            "Expected at most 1 known-players write for 8 concurrent lookups"
+        );
+
+        let disk_cache: HashMap<String, PlayerMmrRecord> =
+            serde_json::from_value(read_json_file(&mmr_cache_file()).unwrap()).unwrap();
+        for i in 0..8 {
+            let key = format!("pid:steam|7656119800000010{i}|0");
+            assert!(disk_cache.contains_key(&key), "Missing {key} on disk");
+        }
+    }
+
+    #[test]
+    fn eviction_and_ttl_caps_all_three_stores_on_load_and_flush() {
+        let _guard = TEST_STORE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        flush_all_stores();
+
+        // 1. Direct cache TTL + capacity pruning (as used on load and before flush)
+        let now = now_sec();
+        let mut cache_sample = HashMap::new();
+        cache_sample.insert(
+            "expired_ok".into(),
+            sample_record("expired_ok", "ok", now - DEFAULT_CACHE_TTL_SECS - 5),
+        );
+        cache_sample.insert(
+            "expired_neg".into(),
+            sample_record("expired_neg", "not_found", now - NEGATIVE_CACHE_TTL_SECS - 5),
+        );
+        for i in 0..550u64 {
+            cache_sample.insert(
+                format!("fresh_{i:04}"),
+                sample_record(&format!("fresh_{i:04}"), "ok", now - 550 + i),
+            );
+        }
+        prune_and_evict_cache(&mut cache_sample, now);
+        assert!(!cache_sample.contains_key("expired_ok"));
+        assert!(!cache_sample.contains_key("expired_neg"));
+        assert_eq!(cache_sample.len(), MAX_CACHE_ENTRIES);
+        assert!(!cache_sample.contains_key("fresh_0000"));
+        assert!(cache_sample.contains_key("fresh_0549"));
+
+        // 2. Direct load-time eviction for RecencyMap
+        let mut oversized_known = HashMap::new();
+        for i in 0..2050 {
+            oversized_known.insert(format!("load_{i:04}"), format!("Steam|{i}|0"));
+        }
+        let loaded_known = RecencyMap::from_entries(oversized_known, MAX_KNOWN_PLAYERS_ENTRIES);
+        assert_eq!(loaded_known.entries.len(), MAX_KNOWN_PLAYERS_ENTRIES);
+
+        // 3. Live store eviction + persistence for CACHE, PEAKS, KNOWN_PLAYERS
+        clear_cache();
+        {
+            let mut c = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+            c.clear();
+            for i in 0..530u64 {
+                c.insert(
+                    format!("live_cache_{i:04}"),
+                    sample_record(&format!("live_cache_{i:04}"), "ok", now - 530 + i),
+                );
+            }
+        }
+        mark_store_dirty(StoreKind::Cache);
+
+        {
+            let mut p = peaks_map().lock().unwrap_or_else(|e| e.into_inner());
+            p.entries.clear();
+            p.recency.clear();
+            p.clock = 0;
+            for i in 0..2040 {
+                let mut m = HashMap::new();
+                m.insert("ranked_2v2".into(), 1000 + i as i32);
+                p.insert(format!("peak_player_{i:04}"), m, MAX_PEAKS_ENTRIES);
+            }
+            // Touch an early entry so recency tracking preserves it
+            p.touch("peak_player_0000");
+        }
+        mark_store_dirty(StoreKind::Peaks);
+
+        {
+            let mut k = known_players_map().lock().unwrap_or_else(|e| e.into_inner());
+            k.entries.clear();
+            k.recency.clear();
+            k.clock = 0;
+            for i in 0..2040 {
+                k.insert(
+                    format!("known_player_{i:04}"),
+                    format!("Steam|765611980000{i:04}|0"),
+                    MAX_KNOWN_PLAYERS_ENTRIES,
+                );
+            }
+        }
+        // Touch an early entry via public lookup API
+        assert!(lookup_known_primary_id("known_player_0000").is_some());
+        mark_store_dirty(StoreKind::KnownPlayers);
+
+        flush_all_stores();
+
+        let disk_cache: HashMap<String, PlayerMmrRecord> =
+            serde_json::from_value(read_json_file(&mmr_cache_file()).unwrap()).unwrap();
+        assert_eq!(disk_cache.len(), MAX_CACHE_ENTRIES);
+        assert!(!disk_cache.contains_key("live_cache_0000"));
+        assert!(disk_cache.contains_key("live_cache_0529"));
+
+        let disk_peaks: HashMap<String, HashMap<String, i32>> =
+            serde_json::from_value(read_json_file(&player_peaks_file()).unwrap()).unwrap();
+        assert_eq!(disk_peaks.len(), MAX_PEAKS_ENTRIES);
+        assert!(disk_peaks.contains_key("peak_player_0000"));
+        assert!(!disk_peaks.contains_key("peak_player_0001"));
+
+        let disk_known: HashMap<String, String> =
+            serde_json::from_value(read_json_file(&known_players_file()).unwrap()).unwrap();
+        assert_eq!(disk_known.len(), MAX_KNOWN_PLAYERS_ENTRIES);
+        assert!(disk_known.contains_key("known_player_0000"));
+        assert!(!disk_known.contains_key("known_player_0001"));
+    }
+
+    #[test]
+    fn flush_all_stores_persists_dirty_updates_and_clear_cache_clears_memory_and_disk() {
+        let _guard = TEST_STORE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        flush_all_stores();
+        clear_cache();
+
+        let now = now_sec();
+        insert_cache_record(
+            "pid:steam|76561198999999999|0".into(),
+            sample_record("FlushTarget", "ok", now),
+        );
+        let mut playlists = vec![PlaylistRating {
+            key: PlaylistKey::Ranked2v2,
+            name: "Ranked Doubles 2v2".into(),
+            rating: 1555,
+            tier_name: "Grand Champion I".into(),
+            division_name: "Division II".into(),
+            peak_rating: None,
+            peak_source: None,
+            matches_played: None,
+            win_streak: None,
+        }];
+        apply_and_persist_peaks("Steam|76561198999999999|0", &mut playlists);
+        remember_player_identity("FlushTarget", "Steam|76561198999999999|0");
+
+        flush_all_stores();
+
+        let disk_cache: HashMap<String, PlayerMmrRecord> =
+            serde_json::from_value(read_json_file(&mmr_cache_file()).unwrap()).unwrap();
+        assert!(disk_cache.contains_key("pid:steam|76561198999999999|0"));
+
+        let disk_peaks: HashMap<String, HashMap<String, i32>> =
+            serde_json::from_value(read_json_file(&player_peaks_file()).unwrap()).unwrap();
+        assert_eq!(
+            disk_peaks
+                .get("steam|76561198999999999|0")
+                .and_then(|m| m.get("ranked_2v2"))
+                .copied(),
+            Some(1555)
+        );
+
+        let disk_known: HashMap<String, String> =
+            serde_json::from_value(read_json_file(&known_players_file()).unwrap()).unwrap();
+        assert_eq!(
+            disk_known.get("flushtarget").map(String::as_str),
+            Some("Steam|76561198999999999|0")
+        );
+
+        // Now verify clear_cache() clears both memory and disk immediately
+        clear_cache();
+        assert!(cache_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+        let cleared_disk: HashMap<String, PlayerMmrRecord> =
+            serde_json::from_value(read_json_file(&mmr_cache_file()).unwrap()).unwrap();
+        assert!(cleared_disk.is_empty());
+    }
+
+    #[test]
+    fn benchmark_8_thread_concurrent_writes_before_vs_after() {
+        let _guard = TEST_STORE_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        flush_all_stores();
+
+        // --- BEFORE: synchronous serde_json::to_value + write_json_atomic inside Mutex on 2000-entry store ---
+        let mut baseline_map = HashMap::with_capacity(MAX_KNOWN_PLAYERS_ENTRIES);
+        for i in 0..MAX_KNOWN_PLAYERS_ENTRIES {
+            baseline_map.insert(
+                format!("bench_seed_{i:04}"),
+                format!("Steam|765611981000{i:04}|0"),
+            );
+        }
+        let baseline_mutex = Mutex::new(baseline_map);
+        let baseline_path = std::env::temp_dir().join(format!(
+            "rl-mmr-bench-before-{}.json",
+            std::process::id()
+        ));
+        let before_writes = AtomicUsize::new(0);
+
+        let before_start = Instant::now();
+        let before_thread_times: Vec<Duration> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    let m = &baseline_mutex;
+                    let p = &baseline_path;
+                    let w = &before_writes;
+                    s.spawn(move || {
+                        let t0 = Instant::now();
+                        let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.insert(
+                            format!("bench_new_{i}"),
+                            format!("Steam|765611989900000{i}|0"),
+                        );
+                        if let Ok(val) = serde_json::to_value(&*guard) {
+                            let _ = write_json_atomic(p, &val);
+                            w.fetch_add(1, Ordering::SeqCst);
+                        }
+                        t0.elapsed()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let before_elapsed = before_start.elapsed();
+        let before_max_thread = before_thread_times.into_iter().max().unwrap_or_default();
+        let before_write_count = before_writes.load(Ordering::SeqCst);
+        let _ = std::fs::remove_file(&baseline_path);
+
+        // --- AFTER: debounced dirty-flag signaling outside lock + single direct-serialized flush ---
+        {
+            let mut k = known_players_map().lock().unwrap_or_else(|e| e.into_inner());
+            k.entries.clear();
+            k.recency.clear();
+            k.clock = 0;
+            for i in 0..MAX_KNOWN_PLAYERS_ENTRIES {
+                k.insert(
+                    format!("bench_seed_{i:04}"),
+                    format!("Steam|765611981000{i:04}|0"),
+                    MAX_KNOWN_PLAYERS_ENTRIES,
+                );
+            }
+        }
+        flush_all_stores();
+        reset_test_counters();
+
+        let after_start = Instant::now();
+        let after_thread_times: Vec<Duration> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|i| {
+                    s.spawn(move || {
+                        let t0 = Instant::now();
+                        remember_player_identity(
+                            &format!("bench_new_{i}"),
+                            &format!("Steam|765611989900000{i}|0"),
+                        );
+                        t0.elapsed()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let after_elapsed = after_start.elapsed();
+        let after_max_thread = after_thread_times.into_iter().max().unwrap_or_default();
+
+        // Coalesced single flush after burst
+        flush_all_stores();
+        let after_write_count = KNOWN_PLAYERS_DISK_WRITE_COUNT.load(Ordering::SeqCst);
+
+        println!(
+            "BENCHMARK (2000-entry store, 8 concurrent threads):\n  BEFORE (sync in mutex): burst={:?}, max_thread={:?}, disk_writes={}\n  AFTER  (debounced):     burst={:?}, max_thread={:?}, disk_writes={}",
+            before_elapsed,
+            before_max_thread,
+            before_write_count,
+            after_elapsed,
+            after_max_thread,
+            after_write_count
+        );
+
+        assert_eq!(before_write_count, 8);
+        assert_eq!(after_write_count, 1);
+        assert!(
+            after_elapsed < before_elapsed,
+            "Expected debounced burst ({after_elapsed:?}) to be faster than synchronous burst ({before_elapsed:?})"
         );
     }
 }

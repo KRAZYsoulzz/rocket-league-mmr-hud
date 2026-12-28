@@ -1,7 +1,8 @@
+use serde::Serialize;
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -62,7 +63,7 @@ pub fn read_json_file(path: &PathBuf) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-pub fn write_json_atomic(path: &PathBuf, value: &Value) -> bool {
+pub fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> bool {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
