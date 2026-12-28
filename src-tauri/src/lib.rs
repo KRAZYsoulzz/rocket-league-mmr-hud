@@ -383,20 +383,8 @@ fn window_set_click_through(
 }
 
 #[tauri::command]
-fn window_set_always_on_top(app: AppHandle, enabled: bool) {
-    if let Some(win) = app.get_webview_window("main") {
-        set_window_topmost(&win, enabled);
-    }
-}
-
-#[tauri::command]
-fn window_set_opacity(app: AppHandle, app_state: State<'_, AppState>, opacity: f64) -> f64 {
+fn window_set_opacity(app: AppHandle, opacity: f64) -> f64 {
     let clamped = opacity.clamp(0.4, 1.0);
-    app_state
-        .win_mgr
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .last_opacity = clamped;
     if let Some(win) = app.get_webview_window("main") {
         return set_window_opacity(&win, clamped);
     }
@@ -412,7 +400,6 @@ fn window_minimize(app: AppHandle) {
 
 #[tauri::command]
 fn window_close(app: AppHandle, app_state: State<'_, AppState>) {
-    storage::flush_pending_bounds();
     app_state.watcher.stop();
     input_hooks::stop_input_hooks();
     app.exit(0);
@@ -731,7 +718,6 @@ async fn updater_install(app: AppHandle, app_state: State<'_, AppState>) -> Resu
     };
     let was_watching = app_state.watcher.is_running();
     let last_monitor = app_state.watcher.current_monitor_index();
-    storage::flush_pending_bounds();
     app_state.watcher.stop();
     input_hooks::stop_input_hooks();
     if let Err(e) = update.install(bytes) {
@@ -1045,7 +1031,6 @@ pub fn run() {
                 let app_for_ev = handle.clone();
                 main_win.on_window_event(move |ev| match ev {
                     tauri::WindowEvent::CloseRequested { .. } => {
-                        storage::flush_pending_bounds();
                         let st_handle = app_for_ev.state::<AppState>();
                         st_handle.watcher.stop();
                         input_hooks::stop_input_hooks();
@@ -1120,7 +1105,6 @@ pub fn run() {
             state_save,
             window_set_mode,
             window_set_click_through,
-            window_set_always_on_top,
             window_set_opacity,
             window_minimize,
             window_close,

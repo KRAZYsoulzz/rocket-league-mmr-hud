@@ -863,19 +863,6 @@ pub fn lookup_player_mmr_with_id(
     rec
 }
 
-pub fn lookup_player_mmr(
-    lookup_name: &str,
-    preferred_platform: Option<&str>,
-    api_key: Option<&str>,
-    force_refresh: bool,
-) -> PlayerMmrRecord {
-    let opts = LookupOptions {
-        mmr_api_base: None,
-        rapidapi_key: api_key.map(str::to_string),
-    };
-    lookup_player_mmr_with_id(lookup_name, None, preferred_platform, &opts, force_refresh)
-}
-
 pub fn clear_cache() {
     let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
     guard.clear();
