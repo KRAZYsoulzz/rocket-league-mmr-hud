@@ -6,12 +6,23 @@ use crate::storage::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MMR_API_BASE: &str = "https://mmr.kmdw.dev";
 const DEFAULT_CACHE_TTL_SECS: u64 = 10 * 60;
-const NEGATIVE_CACHE_TTL_SECS: u64 = 90;
+const NEGATIVE_CACHE_TTL_SECS: u64 = 15;
+const MAX_CACHE_ENTRIES: usize = 512;
+const MAX_TRANSIENT_RETRIES: usize = 2;
+#[cfg(not(test))]
+const CACHE_PERSIST_DEBOUNCE: Duration = Duration::from_millis(350);
+#[cfg(test)]
+const CACHE_PERSIST_DEBOUNCE: Duration = Duration::from_millis(120);
+#[cfg(not(test))]
+const RETRY_BACKOFF_MS: [u64; MAX_TRANSIENT_RETRIES] = [200, 400];
+#[cfg(test)]
+const RETRY_BACKOFF_MS: [u64; MAX_TRANSIENT_RETRIES] = [20, 40];
 
 const RANK_NAMES: [&str; 23] = [
     "Unranked",
@@ -78,17 +89,72 @@ pub struct LookupOptions {
     pub rapidapi_key: Option<String>,
 }
 
+struct InFlightSlot {
+    result: Mutex<Option<PlayerMmrRecord>>,
+    cvar: Condvar,
+}
+
+struct InFlightLeader {
+    key: String,
+    slot: Arc<InFlightSlot>,
+    completed: bool,
+}
+
+impl InFlightLeader {
+    fn finish(mut self, rec: PlayerMmrRecord) -> PlayerMmrRecord {
+        self.completed = true;
+        in_flight_map()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        {
+            let mut guard = self.slot.result.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(rec.clone());
+        }
+        self.slot.cvar.notify_all();
+        rec
+    }
+}
+
+impl Drop for InFlightLeader {
+    fn drop(&mut self) {
+        if !self.completed {
+            in_flight_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.key);
+            self.slot.cvar.notify_all();
+        }
+    }
+}
+
+enum InFlightAcquire {
+    Leader(InFlightLeader),
+    Follower(Arc<InFlightSlot>),
+}
+
 static CACHE: OnceLock<Mutex<HashMap<String, PlayerMmrRecord>>> = OnceLock::new();
 static PEAKS: OnceLock<Mutex<HashMap<String, HashMap<String, i32>>>> = OnceLock::new();
 static KNOWN_PLAYERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static IN_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<InFlightSlot>>>> = OnceLock::new();
 static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+static CACHE_DIRTY: OnceLock<(Mutex<Option<Instant>>, Condvar)> = OnceLock::new();
+static CACHE_FLUSHER_STARTED: OnceLock<()> = OnceLock::new();
+static CACHE_DISK_WRITES: AtomicU64 = AtomicU64::new(0);
+
+static PEAKS_DIRTY: OnceLock<(Mutex<Option<Instant>>, Condvar)> = OnceLock::new();
+static PEAKS_FLUSHER_STARTED: OnceLock<()> = OnceLock::new();
+
+static KNOWN_PLAYERS_DIRTY: OnceLock<(Mutex<Option<Instant>>, Condvar)> = OnceLock::new();
+static KNOWN_PLAYERS_FLUSHER_STARTED: OnceLock<()> = OnceLock::new();
 
 fn http_agent() -> &'static ureq::Agent {
     HTTP_AGENT.get_or_init(|| {
         ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(4))
-            .timeout_read(Duration::from_secs(6))
-            .timeout(Duration::from_secs(8))
+            .timeout_connect(Duration::from_secs(3))
+            .timeout_read(Duration::from_secs(5))
+            .timeout(Duration::from_secs(6))
             .build()
     })
 }
@@ -100,11 +166,82 @@ fn now_sec() -> u64 {
         .unwrap_or(0)
 }
 
+fn in_flight_map() -> &'static Mutex<HashMap<String, Arc<InFlightSlot>>> {
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn acquire_in_flight(key: &str) -> InFlightAcquire {
+    let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = map.get(key) {
+        return InFlightAcquire::Follower(existing.clone());
+    }
+    let slot = Arc::new(InFlightSlot {
+        result: Mutex::new(None),
+        cvar: Condvar::new(),
+    });
+    map.insert(key.to_string(), slot.clone());
+    InFlightAcquire::Leader(InFlightLeader {
+        key: key.to_string(),
+        slot,
+        completed: false,
+    })
+}
+
+fn wait_for_in_flight(slot: &InFlightSlot) -> Option<PlayerMmrRecord> {
+    let mut guard = slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while guard.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let (next_guard, timeout_res) = slot
+            .cvar
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next_guard;
+        if timeout_res.timed_out() {
+            break;
+        }
+    }
+    guard.clone()
+}
+
+fn cache_ttl_for(rec: &PlayerMmrRecord) -> u64 {
+    if rec.status == "ok" {
+        DEFAULT_CACHE_TTL_SECS
+    } else {
+        NEGATIVE_CACHE_TTL_SECS
+    }
+}
+
+fn prune_cache_if_needed(map: &mut HashMap<String, PlayerMmrRecord>, now: u64, max_entries: usize) {
+    if map.len() <= max_entries {
+        return;
+    }
+    // First evict expired entries
+    map.retain(|_, rec| now.saturating_sub(rec.fetched_at_sec) < cache_ttl_for(rec));
+    if map.len() <= max_entries {
+        return;
+    }
+    // Then evict oldest entries by fetched_at_sec
+    let excess = map.len() - max_entries;
+    let mut entries: Vec<(String, u64)> = map
+        .iter()
+        .map(|(k, v)| (k.clone(), v.fetched_at_sec))
+        .collect();
+    entries.sort_by_key(|(_, ts)| *ts);
+    for (k, _) in entries.into_iter().take(excess) {
+        map.remove(&k);
+    }
+}
+
 fn cache_map() -> &'static Mutex<HashMap<String, PlayerMmrRecord>> {
     CACHE.get_or_init(|| {
-        let loaded = read_json_file(&mmr_cache_file())
+        let mut loaded = read_json_file(&mmr_cache_file())
             .and_then(|v| serde_json::from_value::<HashMap<String, PlayerMmrRecord>>(v).ok())
             .unwrap_or_default();
+        prune_cache_if_needed(&mut loaded, now_sec(), MAX_CACHE_ENTRIES);
         Mutex::new(loaded)
     })
 }
@@ -129,7 +266,9 @@ fn known_players_map() -> &'static Mutex<HashMap<String, String>> {
 
 fn persist_cache(map: &HashMap<String, PlayerMmrRecord>) {
     if let Ok(val) = serde_json::to_value(map) {
-        let _ = write_json_atomic(&mmr_cache_file(), &val);
+        if write_json_atomic(&mmr_cache_file(), &val) {
+            CACHE_DISK_WRITES.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -145,6 +284,107 @@ fn persist_known_players(map: &HashMap<String, String>) {
     }
 }
 
+fn schedule_debounced_flush<F>(
+    dirty_cell: &'static OnceLock<(Mutex<Option<Instant>>, Condvar)>,
+    started_cell: &'static OnceLock<()>,
+    thread_name: &'static str,
+    flush_fn: F,
+) where
+    F: Fn() + Send + Sync + 'static,
+{
+    let (lock, cvar) = dirty_cell.get_or_init(|| (Mutex::new(None), Condvar::new()));
+    {
+        let mut deadline = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *deadline = Some(Instant::now() + CACHE_PERSIST_DEBOUNCE);
+        cvar.notify_one();
+    }
+    started_cell.get_or_init(|| {
+        std::thread::Builder::new()
+            .name(thread_name.into())
+            .spawn(move || {
+                let (lock, cvar) = dirty_cell.get_or_init(|| (Mutex::new(None), Condvar::new()));
+                loop {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let target = match *guard {
+                        Some(ts) => ts,
+                        None => {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            match *guard {
+                                Some(ts) => ts,
+                                None => continue,
+                            }
+                        }
+                    };
+                    let now = Instant::now();
+                    if now < target {
+                        let _ = cvar
+                            .wait_timeout(guard, target - now)
+                            .unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    *guard = None;
+                    drop(guard);
+                    flush_fn();
+                }
+            })
+            .ok();
+    });
+}
+
+fn schedule_cache_persist() {
+    schedule_debounced_flush(
+        &CACHE_DIRTY,
+        &CACHE_FLUSHER_STARTED,
+        "mmr-cache-flusher",
+        || {
+            let snapshot = {
+                let guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+            persist_cache(&snapshot);
+        },
+    );
+}
+
+fn schedule_peaks_persist() {
+    schedule_debounced_flush(
+        &PEAKS_DIRTY,
+        &PEAKS_FLUSHER_STARTED,
+        "mmr-peaks-flusher",
+        || {
+            let snapshot = {
+                let guard = peaks_map().lock().unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+            persist_peaks(&snapshot);
+        },
+    );
+}
+
+fn schedule_known_players_persist() {
+    schedule_debounced_flush(
+        &KNOWN_PLAYERS_DIRTY,
+        &KNOWN_PLAYERS_FLUSHER_STARTED,
+        "mmr-known-flusher",
+        || {
+            let snapshot = {
+                let guard = known_players_map().lock().unwrap_or_else(|e| e.into_inner());
+                guard.clone()
+            };
+            persist_known_players(&snapshot);
+        },
+    );
+}
+
+fn store_cache_entry(ckey: String, rec: &PlayerMmrRecord) {
+    {
+        let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(ckey, rec.clone());
+        prune_cache_if_needed(&mut guard, now_sec(), MAX_CACHE_ENTRIES);
+    }
+    schedule_cache_persist();
+}
+
 /// Remember a verified `(display_name -> PrimaryId)` mapping from live StatsAPI or Launch.log
 /// so manual lookups and OCR fallback resolve known players immediately to exact platform IDs.
 pub fn remember_player_identity(name: &str, primary_id: &str) {
@@ -154,10 +394,17 @@ pub fn remember_player_identity(name: &str, primary_id: &str) {
         return;
     }
     let key = clean_name.to_ascii_lowercase();
-    let mut guard = known_players_map().lock().unwrap_or_else(|e| e.into_inner());
-    if guard.get(&key).map(String::as_str) != Some(clean_pid) {
-        guard.insert(key, clean_pid.to_string());
-        persist_known_players(&guard);
+    let changed = {
+        let mut guard = known_players_map().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.get(&key).map(String::as_str) != Some(clean_pid) {
+            guard.insert(key, clean_pid.to_string());
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        schedule_known_players_persist();
     }
 }
 
@@ -412,31 +659,34 @@ fn apply_and_persist_peaks(player_key: &str, playlists: &mut [PlaylistRating]) {
         return;
     }
     let pk_key = player_key.to_ascii_lowercase();
-    let mut guard = peaks_map().lock().unwrap_or_else(|e| e.into_inner());
-    let entry = guard.entry(pk_key).or_default();
-    let mut dirty = false;
+    let dirty = {
+        let mut guard = peaks_map().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(pk_key).or_default();
+        let mut dirty = false;
 
-    for pl in playlists.iter_mut() {
-        let pkey = crate::session::playlist_id_key(pl.key).to_string();
-        let candidate = pl.peak_rating.unwrap_or(pl.rating).max(pl.rating);
-        let stored = entry.get(&pkey).copied().unwrap_or(0);
-        let best = stored.max(candidate);
-        if best > stored {
-            entry.insert(pkey, best);
-            dirty = true;
-        }
-        if pl.peak_rating.is_none() {
-            pl.peak_rating = Some(best);
-            pl.peak_source = Some("observed".into());
-        } else if let Some(existing_peak) = pl.peak_rating {
-            if best > existing_peak {
+        for pl in playlists.iter_mut() {
+            let pkey = crate::session::playlist_id_key(pl.key).to_string();
+            let candidate = pl.peak_rating.unwrap_or(pl.rating).max(pl.rating);
+            let stored = entry.get(&pkey).copied().unwrap_or(0);
+            let best = stored.max(candidate);
+            if best > stored {
+                entry.insert(pkey, best);
+                dirty = true;
+            }
+            if pl.peak_rating.is_none() {
                 pl.peak_rating = Some(best);
+                pl.peak_source = Some("observed".into());
+            } else if let Some(existing_peak) = pl.peak_rating {
+                if best > existing_peak {
+                    pl.peak_rating = Some(best);
+                }
             }
         }
-    }
+        dirty
+    };
 
     if dirty {
-        persist_peaks(&guard);
+        schedule_peaks_persist();
     }
 }
 
@@ -561,6 +811,33 @@ pub fn resolve_to_primary_id(
     None
 }
 
+fn is_transient_ureq_error(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::Transport(_) => true,
+        ureq::Error::Status(code, _) => *code == 429 || (500..=599).contains(code),
+    }
+}
+
+fn call_with_transient_retries<F>(mut call_fn: F) -> Result<ureq::Response, ureq::Error>
+where
+    F: FnMut() -> Result<ureq::Response, ureq::Error>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match call_fn() {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                if attempt < MAX_TRANSIENT_RETRIES && is_transient_ureq_error(&err) {
+                    std::thread::sleep(Duration::from_millis(RETRY_BACKOFF_MS[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
 fn query_mmr_api_v2(base_url: &str, primary_id: &str) -> Result<Vec<PlaylistRating>, (String, String)> {
     let base = base_url.trim().trim_end_matches('/');
     let base = if base.is_empty() {
@@ -572,12 +849,13 @@ fn query_mmr_api_v2(base_url: &str, primary_id: &str) -> Result<Vec<PlaylistRati
         "{base}/get-skills?playerId={}",
         encode_uri_component(primary_id)
     );
-    match http_agent()
-        .get(&url)
-        .set("Accept", "application/json")
-        .set("User-Agent", "ScoreWings-RL-MMR-HUD/2.0")
-        .call()
-    {
+    match call_with_transient_retries(|| {
+        http_agent()
+            .get(&url)
+            .set("Accept", "application/json")
+            .set("User-Agent", "ScoreWings-RL-MMR-HUD/2.0")
+            .call()
+    }) {
         Ok(resp) => match resp.into_json::<Value>() {
             Ok(val) => {
                 if let Some(err) = val.get("error").and_then(|v| v.as_str()) {
@@ -612,15 +890,16 @@ fn query_rapidapi_ranks(player_query: &str, rapidapi_key: &str) -> Result<Vec<Pl
         "https://rocket-league1.p.rapidapi.com/ranks/{}",
         encode_uri_component(player_query.trim())
     );
-    match http_agent()
-        .get(&url)
-        .set("Accept", "application/json")
-        .set("Accept-Encoding", "identity")
-        .set("User-Agent", "ScoreWings-RL-MMR-HUD/2.0")
-        .set("X-RapidAPI-Key", rapidapi_key.trim())
-        .set("X-RapidAPI-Host", "rocket-league1.p.rapidapi.com")
-        .call()
-    {
+    match call_with_transient_retries(|| {
+        http_agent()
+            .get(&url)
+            .set("Accept", "application/json")
+            .set("Accept-Encoding", "identity")
+            .set("User-Agent", "ScoreWings-RL-MMR-HUD/2.0")
+            .set("X-RapidAPI-Key", rapidapi_key.trim())
+            .set("X-RapidAPI-Host", "rocket-league1.p.rapidapi.com")
+            .call()
+    }) {
         Ok(resp) => match resp.into_json::<Value>() {
             Ok(val) => {
                 let playlists = parse_rapidapi_ranks_json(&val);
@@ -693,15 +972,53 @@ pub fn lookup_player_mmr_with_id(
     if !force_refresh {
         let guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = guard.get(&ckey) {
-            let ttl = if cached.status == "ok" {
-                DEFAULT_CACHE_TTL_SECS
-            } else {
-                NEGATIVE_CACHE_TTL_SECS
-            };
-            if now.saturating_sub(cached.fetched_at_sec) < ttl {
+            if now.saturating_sub(cached.fetched_at_sec) < cache_ttl_for(cached) {
                 let mut cloned = cached.clone();
                 cloned.from_cache = true;
                 return cloned;
+            }
+        }
+    }
+
+    // Deduplicate concurrent in-flight network lookups for the same player key
+    let leader = match acquire_in_flight(&ckey) {
+        InFlightAcquire::Leader(l) => l,
+        InFlightAcquire::Follower(slot) => {
+            if let Some(rec) = wait_for_in_flight(&slot) {
+                return rec;
+            }
+            // Leader timed out or dropped unexpectedly — re-check cache or retry once
+            match acquire_in_flight(&ckey) {
+                InFlightAcquire::Leader(l) => l,
+                InFlightAcquire::Follower(slot2) => {
+                    if let Some(rec) = wait_for_in_flight(&slot2) {
+                        return rec;
+                    }
+                    return PlayerMmrRecord {
+                        lookup_name: clean_name.to_string(),
+                        primary_id: explicit_pid.map(str::to_string),
+                        platform: preferred_platform.map(str::to_string),
+                        status: "error".into(),
+                        error: Some("Timed out waiting for in-flight MMR lookup".into()),
+                        provider: None,
+                        playlists: vec![],
+                        fetched_at_sec: now_sec(),
+                        from_cache: false,
+                    };
+                }
+            }
+        }
+    };
+
+    // Re-check cache once we become leader in case another lookup just populated it
+    if !force_refresh {
+        let now2 = now_sec();
+        let guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(&ckey) {
+            if now2.saturating_sub(cached.fetched_at_sec) < cache_ttl_for(cached) {
+                let mut cloned = cached.clone();
+                cloned.from_cache = true;
+                return leader.finish(cloned);
             }
         }
     }
@@ -769,10 +1086,8 @@ pub fn lookup_player_mmr_with_id(
                     fetched_at_sec: now_sec(),
                     from_cache: false,
                 };
-                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(ckey, rec.clone());
-                persist_cache(&guard);
-                return rec;
+                store_cache_entry(ckey, &rec);
+                return leader.finish(rec);
             }
             Err((st, err)) => {
                 // If RapidAPI is configured and PsyNet lookup failed, fall through to RapidAPI
@@ -788,10 +1103,8 @@ pub fn lookup_player_mmr_with_id(
                         fetched_at_sec: now_sec(),
                         from_cache: false,
                     };
-                    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                    guard.insert(ckey, rec.clone());
-                    persist_cache(&guard);
-                    return rec;
+                    store_cache_entry(ckey, &rec);
+                    return leader.finish(rec);
                 }
             }
         }
@@ -817,10 +1130,8 @@ pub fn lookup_player_mmr_with_id(
                     fetched_at_sec: now_sec(),
                     from_cache: false,
                 };
-                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(ckey, rec.clone());
-                persist_cache(&guard);
-                return rec;
+                store_cache_entry(ckey, &rec);
+                return leader.finish(rec);
             }
             Err((st, err)) => {
                 let rec = PlayerMmrRecord {
@@ -834,10 +1145,8 @@ pub fn lookup_player_mmr_with_id(
                     fetched_at_sec: now_sec(),
                     from_cache: false,
                 };
-                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(ckey, rec.clone());
-                persist_cache(&guard);
-                return rec;
+                store_cache_entry(ckey, &rec);
+                return leader.finish(rec);
             }
         }
     }
@@ -857,10 +1166,8 @@ pub fn lookup_player_mmr_with_id(
         fetched_at_sec: now_sec(),
         from_cache: false,
     };
-    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(ckey, rec.clone());
-    persist_cache(&guard);
-    rec
+    store_cache_entry(ckey, &rec);
+    leader.finish(rec)
 }
 
 pub fn lookup_player_mmr(
@@ -877,9 +1184,12 @@ pub fn lookup_player_mmr(
 }
 
 pub fn clear_cache() {
-    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-    guard.clear();
-    persist_cache(&guard);
+    let snapshot = {
+        let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+        guard.clone()
+    };
+    persist_cache(&snapshot);
 }
 
 #[cfg(test)]
@@ -950,6 +1260,193 @@ mod tests {
         assert_eq!(
             resolve_to_primary_id("xbox|2535406323093615|0", None).as_deref(),
             Some("XboxOne|2535406323093615|0")
+        );
+    }
+
+    #[test]
+    fn prunes_cache_to_max_entries_evicting_oldest() {
+        let mut map = HashMap::new();
+        let now = 10_000u64;
+        for i in 0..10u64 {
+            map.insert(
+                format!("pid:steam|{i}|0"),
+                PlayerMmrRecord {
+                    lookup_name: format!("P{i}"),
+                    primary_id: Some(format!("Steam|{i}|0")),
+                    platform: Some("steam".into()),
+                    status: "ok".into(),
+                    error: None,
+                    provider: Some("psynet_live".into()),
+                    playlists: vec![],
+                    fetched_at_sec: now - (10 - i),
+                    from_cache: false,
+                },
+            );
+        }
+        prune_cache_if_needed(&mut map, now, 4);
+        assert_eq!(map.len(), 4);
+        // The 4 newest entries (i = 6, 7, 8, 9) should survive
+        for i in 6..10u64 {
+            assert!(map.contains_key(&format!("pid:steam|{i}|0")));
+        }
+        for i in 0..6u64 {
+            assert!(!map.contains_key(&format!("pid:steam|{i}|0")));
+        }
+    }
+
+    #[test]
+    fn uses_short_negative_cache_ttl() {
+        assert!(NEGATIVE_CACHE_TTL_SECS <= 20);
+        assert!(NEGATIVE_CACHE_TTL_SECS > 0);
+    }
+
+    fn spawn_mock_mmr_server(
+        responses: Vec<(&'static str, String)>,
+        delay: Duration,
+    ) -> (String, Arc<AtomicU64>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_clone = hits.clone();
+
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        (format!("http://{}", addr), hits)
+    }
+
+    static MOCK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn deduplicates_concurrent_in_flight_lookups() {
+        let _guard = MOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ok_body = json!({
+            "playlists": [{ "id": 11, "mmr": 1250, "tier": 17, "division": 1 }]
+        })
+        .to_string();
+        let (base_url, hits) =
+            spawn_mock_mmr_server(vec![("200 OK", ok_body)], Duration::from_millis(80));
+        let opts = LookupOptions {
+            mmr_api_base: Some(base_url),
+            rapidapi_key: None,
+        };
+        let pid = "Steam|90000000000000001|0";
+        let results: Vec<PlayerMmrRecord> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let opts_ref = &opts;
+                    s.spawn(move || {
+                        lookup_player_mmr_with_id("DedupTest", Some(pid), Some("steam"), opts_ref, true)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        for rec in results {
+            assert_eq!(rec.status, "ok");
+            assert_eq!(rec.playlists[0].rating, 1250);
+        }
+    }
+
+    #[test]
+    fn retries_transient_http_errors_and_recovers() {
+        let _guard = MOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ok_body = json!({
+            "playlists": [{ "id": 11, "mmr": 1310, "tier": 18, "division": 0 }]
+        })
+        .to_string();
+        let (base_url, hits) = spawn_mock_mmr_server(
+            vec![
+                ("503 Service Unavailable", r#"{"error":"busy"}"#.to_string()),
+                ("200 OK", ok_body),
+            ],
+            Duration::from_millis(5),
+        );
+        let opts = LookupOptions {
+            mmr_api_base: Some(base_url),
+            rapidapi_key: None,
+        };
+        let rec = lookup_player_mmr_with_id(
+            "RetryTest",
+            Some("Steam|90000000000000002|0"),
+            Some("steam"),
+            &opts,
+            true,
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(rec.status, "ok");
+        assert_eq!(rec.playlists[0].rating, 1310);
+    }
+
+    #[test]
+    fn batches_multiple_concurrent_lookups_into_single_debounced_cache_write() {
+        let _guard = MOCK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Wait for any prior test's debounced flush to settle
+        std::thread::sleep(CACHE_PERSIST_DEBOUNCE + Duration::from_millis(120));
+        let writes_before = CACHE_DISK_WRITES.load(Ordering::Relaxed);
+
+        let ok_body = json!({
+            "playlists": [{ "id": 11, "mmr": 1190, "tier": 16, "division": 2 }]
+        })
+        .to_string();
+        let (base_url, _hits) = spawn_mock_mmr_server(
+            vec![
+                ("200 OK", ok_body.clone()),
+                ("200 OK", ok_body.clone()),
+                ("200 OK", ok_body.clone()),
+                ("200 OK", ok_body),
+            ],
+            Duration::from_millis(5),
+        );
+        let opts = LookupOptions {
+            mmr_api_base: Some(base_url),
+            rapidapi_key: None,
+        };
+
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let opts_ref = &opts;
+                s.spawn(move || {
+                    let pid = format!("Steam|9000000000000010{i}|0");
+                    let rec = lookup_player_mmr_with_id(
+                        &format!("BatchPlayer{i}"),
+                        Some(&pid),
+                        Some("steam"),
+                        opts_ref,
+                        true,
+                    );
+                    assert_eq!(rec.status, "ok");
+                });
+            }
+        });
+
+        // Wait for debounce window to flush once
+        std::thread::sleep(CACHE_PERSIST_DEBOUNCE + Duration::from_millis(120));
+        let writes_delta = CACHE_DISK_WRITES.load(Ordering::Relaxed) - writes_before;
+        assert_eq!(
+            writes_delta, 1,
+            "Expected exactly 1 debounced cache write for 4 concurrent lookups, got {writes_delta}"
         );
     }
 

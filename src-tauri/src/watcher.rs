@@ -9,9 +9,9 @@ use crate::mmr::{
 };
 use crate::ocr::{detect_rgba, get_status};
 use crate::scoreboard::{
-    crop_rgba_norm, detect_match_result, detect_rl_hud_scale_strip, parse_ingame_scoreboard_crop,
-    parse_right_lobby_panel, sample_score_box_club_colors, split_clan_tag, ParsedScoreboard,
-    PlaylistKey, TeamSide,
+    crop_rgba_norm, detect_match_result_for_team, detect_rl_hud_scale_strip,
+    parse_ingame_scoreboard_crop, parse_right_lobby_panel, sample_score_box_club_colors,
+    split_clan_tag, ParsedScoreboard, PlaylistKey, TeamSide,
 };
 use crate::session::{
     load_session, record_match_result_detailed, update_session_playlist_mmr, MatchPlayerStats,
@@ -26,9 +26,31 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+
+/// Post-match PsyNet MMR reconciliation retry schedule (cumulative: 3.5s, 8s, 13s, 19s, 26s, 34s).
+const POST_MATCH_MMR_RETRY_DELAYS_MS: [u64; 6] = [3500, 4500, 5000, 6000, 7000, 8000];
+const MAX_SEEN_IDENTITIES: usize = 512;
+
+struct MmrLookupTarget {
+    index: usize,
+    lookup_name: String,
+    primary_id: Option<String>,
+    platform: Option<String>,
+    force_refresh: bool,
+}
+
+struct MmrLookupJob {
+    generation: u64,
+    lobby_signature: String,
+    expected_match_guid: Option<String>,
+    resolved_playlist: PlaylistKey,
+    is_ocr: bool,
+    opts: LookupOptions,
+    targets: Vec<MmrLookupTarget>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -118,8 +140,11 @@ struct WatcherConfig {
     active_arena: String,
     active_overtime: bool,
     active_scores: (i32, i32),
+    active_match_started: bool,
     active_local_pre_match_mmr: Option<i32>,
     active_player_stats: Vec<MatchPlayerStats>,
+    lookup_generation: u64,
+    seen_identities: HashMap<String, String>,
     last_boost_emit_ms: u64,
     last_boost_payload: HashMap<String, PlayerBoostTelemetry>,
     active_source: String,
@@ -164,8 +189,11 @@ impl Default for WatcherConfig {
             active_arena: String::new(),
             active_overtime: false,
             active_scores: (0, 0),
+            active_match_started: false,
             active_local_pre_match_mmr: None,
             active_player_stats: Vec::new(),
+            lookup_generation: 0,
+            seen_identities: HashMap::new(),
             last_boost_emit_ms: 0,
             last_boost_payload: HashMap::new(),
             active_source: "idle".into(),
@@ -308,9 +336,11 @@ impl WatcherController {
 
     pub fn reset_lobby_memory(&self) {
         let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.lookup_generation = cfg.lookup_generation.wrapping_add(1);
         cfg.last_lobby_sig.clear();
         cfg.current_players.clear();
         cfg.active_match_guid = None;
+        cfg.active_match_started = false;
     }
 
     pub fn current_snapshot(&self) -> Option<ScoreboardSnapshot> {
@@ -368,6 +398,23 @@ impl WatcherController {
             return;
         }
 
+        let (mmr_tx, mmr_rx) = mpsc::channel::<MmrLookupJob>();
+
+        // Thread 0: Dedicated background MMR worker (keeps 30 Hz telemetry and OCR loops non-blocking)
+        {
+            let running = self.running.clone();
+            let config = self.config.clone();
+            let session = self.session.clone();
+            let app_mmr = app.clone();
+
+            std::thread::Builder::new()
+                .name("rl-mmr-worker".into())
+                .spawn(move || {
+                    run_mmr_worker_loop(running, mmr_rx, app_mmr, config, session);
+                })
+                .ok();
+        }
+
         // Thread 1: Official Rocket League Stats API TCP stream (zero injection, zero memory reading)
         {
             let running = self.running.clone();
@@ -376,6 +423,7 @@ impl WatcherController {
             let stats_in_match = self.stats_in_match.clone();
             let monitor_index = self.monitor_index.clone();
             let app_stats = app.clone();
+            let mmr_tx_stats = mmr_tx.clone();
 
             let port = std::env::var("RL_STATS_API_PORT")
                 .ok()
@@ -404,6 +452,7 @@ impl WatcherController {
                             &session,
                             &stats_in_match,
                             &monitor_index,
+                            &mmr_tx_stats,
                             event,
                         );
                     });
@@ -420,6 +469,7 @@ impl WatcherController {
             let stats_in_match = self.stats_in_match.clone();
             let config = self.config.clone();
             let session = self.session.clone();
+            let mmr_tx_ocr = mmr_tx;
 
             std::thread::Builder::new()
                 .name("rl-visual-watcher".into())
@@ -591,6 +641,7 @@ impl WatcherController {
                                             emit_and_merge_ocr_scoreboard(
                                                 &app,
                                                 &config,
+                                                &mmr_tx_ocr,
                                                 synthetic,
                                                 opts,
                                                 left_hex.clone(),
@@ -644,7 +695,12 @@ impl WatcherController {
                                                     .last_lobby_sig =
                                                     parsed.lobby_signature.clone();
                                                 emit_and_merge_ocr_scoreboard(
-                                                    &app, &config, parsed, opts, left_hex,
+                                                    &app,
+                                                    &config,
+                                                    &mmr_tx_ocr,
+                                                    parsed,
+                                                    opts,
+                                                    left_hex,
                                                     right_hex,
                                                 );
                                             }
@@ -665,7 +721,13 @@ impl WatcherController {
                             // Require 2 consecutive matching VICTORY/DEFEAT reads to prevent false positives
                             let banner_ocr = detect_rgba(&crop, cw, ch);
                             if banner_ocr.ok {
-                                if let Some(won) = detect_match_result(&banner_ocr.texts) {
+                                let local_team = {
+                                    let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                                    resolve_local_team(&cfg)
+                                };
+                                if let Some(won) =
+                                    detect_match_result_for_team(&banner_ocr.texts, local_team)
+                                {
                                     let votes = match pending_result_votes {
                                         Some((prev_won, c)) if prev_won == won => c.saturating_add(1),
                                         _ => 1,
@@ -734,12 +796,253 @@ fn emit_system_status(app: &AppHandle, config: &Arc<Mutex<WatcherConfig>>) {
     let _ = app.emit("rl:system-status", status);
 }
 
+fn resolve_local_team(cfg: &WatcherConfig) -> Option<TeamSide> {
+    cfg.current_players.iter().find_map(|p| {
+        let pid = p.primary_id.as_deref().unwrap_or("");
+        let is_local = cfg.local_log.matches_local_player(pid, &p.lookup_name)
+            || cfg.local_log.matches_local_player(pid, &p.raw_name);
+        if !is_local {
+            return None;
+        }
+        match p.team.as_str() {
+            "blue" => Some(TeamSide::Blue),
+            "orange" => Some(TeamSide::Orange),
+            _ => None,
+        }
+    })
+}
+
+fn remember_identity_deduped(cfg: &mut WatcherConfig, name: &str, primary_id: &str) {
+    let clean_name = name.trim();
+    let clean_pid = primary_id.trim();
+    if clean_name.len() < 2 || !clean_pid.contains('|') {
+        return;
+    }
+    let key = clean_name.to_ascii_lowercase();
+    if cfg.seen_identities.get(&key).map(String::as_str) == Some(clean_pid) {
+        return;
+    }
+    if cfg.seen_identities.len() >= MAX_SEEN_IDENTITIES {
+        cfg.seen_identities.clear();
+    }
+    cfg.seen_identities.insert(key, clean_pid.to_string());
+    remember_player_identity(clean_name, clean_pid);
+}
+
+fn infer_early_leave_winner_team(
+    is_online: bool,
+    is_replay: bool,
+    playlist_id: i64,
+    match_started: bool,
+    my_team_num: u8,
+    scores: (i32, i32),
+) -> Option<u8> {
+    if !is_online || is_replay || !is_recordable_online_playlist(playlist_id) || !match_started {
+        return None;
+    }
+    let opp_team_num = if my_team_num == 0 { 1 } else { 0 };
+    if scores.0 > scores.1 {
+        Some(my_team_num)
+    } else {
+        // Leaving while trailing or abandoning a tied online match counts as a loss
+        Some(opp_team_num)
+    }
+}
+
+fn is_lookup_job_current(cfg: &WatcherConfig, job: &MmrLookupJob) -> bool {
+    cfg.lookup_generation == job.generation
+        && cfg.last_lobby_sig == job.lobby_signature
+        && cfg.active_match_guid == job.expected_match_guid
+}
+
+fn apply_mmr_lookup_results(
+    cfg: &mut WatcherConfig,
+    job: &MmrLookupJob,
+    results: Vec<(usize, PlayerMmrRecord)>,
+) -> Option<(ScoreboardSnapshot, Option<i32>)> {
+    if !is_lookup_job_current(cfg, job) {
+        return None;
+    }
+    let mut snapshot = cfg.last_snapshot.clone()?;
+    if snapshot.lobby_signature != job.lobby_signature {
+        return None;
+    }
+
+    for (idx, rec) in results {
+        if let Some(slot) = snapshot.players.get_mut(idx) {
+            if slot.platform.is_none() {
+                slot.platform = rec.platform.clone();
+            }
+            if job.is_ocr && slot.primary_id.is_none() {
+                slot.primary_id = rec.primary_id.clone();
+            }
+            slot.mmr = Some(rec);
+        }
+    }
+
+    let ok_count = snapshot
+        .players
+        .iter()
+        .filter(|p| p.mmr.as_ref().is_some_and(|m| m.status == "ok"))
+        .count();
+    snapshot.status_note = if ok_count == snapshot.players.len() {
+        format!("Live MMR loaded for all {} players.", ok_count)
+    } else if job.is_ocr {
+        format!(
+            "Loaded {}/{} players (enable Stats API for instant 100% IDs).",
+            ok_count,
+            snapshot.players.len()
+        )
+    } else {
+        format!(
+            "Live MMR loaded for {}/{} players.",
+            ok_count,
+            snapshot.players.len()
+        )
+    };
+    snapshot.scanned_at_ms = now_ms();
+
+    let local_rating = if job.is_ocr {
+        None
+    } else {
+        let lr = snapshot.players.iter().find_map(|p| {
+            let is_local = cfg
+                .local_log
+                .matches_local_player(p.primary_id.as_deref().unwrap_or(""), &p.lookup_name);
+            if !is_local {
+                return None;
+            }
+            p.mmr
+                .as_ref()?
+                .playlists
+                .iter()
+                .find(|pl| pl.key == job.resolved_playlist)
+                .map(|pl| pl.rating)
+        });
+        if let Some(r) = lr {
+            if cfg.active_local_pre_match_mmr.is_none() {
+                cfg.active_local_pre_match_mmr = Some(r);
+            }
+        }
+        lr
+    };
+
+    cfg.current_players = snapshot.players.clone();
+    cfg.last_snapshot = Some(snapshot.clone());
+    Some((snapshot, local_rating))
+}
+
+fn run_mmr_worker_loop(
+    running: Arc<AtomicBool>,
+    rx: mpsc::Receiver<MmrLookupJob>,
+    app: AppHandle,
+    config: Arc<Mutex<WatcherConfig>>,
+    session: Arc<Mutex<SessionState>>,
+) {
+    while running.load(Ordering::Relaxed) {
+        let mut job = match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(j) => j,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        // Coalesce superseded queued jobs so rapid lobby changes only fetch the latest lobby
+        while let Ok(newer) = rx.try_recv() {
+            job = newer;
+        }
+        {
+            let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+            if !is_lookup_job_current(&cfg, &job) {
+                continue;
+            }
+        }
+
+        let results: Vec<(usize, PlayerMmrRecord)> = std::thread::scope(|s| {
+            let handles: Vec<_> = job
+                .targets
+                .iter()
+                .map(|target| {
+                    let opts_ref = &job.opts;
+                    s.spawn(move || {
+                        let rec = lookup_player_mmr_with_id(
+                            &target.lookup_name,
+                            target.primary_id.as_deref(),
+                            target.platform.as_deref(),
+                            opts_ref,
+                            target.force_refresh,
+                        );
+                        (target.index, rec)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect()
+        });
+
+        let committed = {
+            let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+            apply_mmr_lookup_results(&mut cfg, &job, results)
+        };
+
+        if let Some((snapshot, local_rating)) = committed {
+            if let Some(r) = local_rating {
+                let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+                if update_session_playlist_mmr(&mut sess, job.resolved_playlist, r, None, None) {
+                    let _ = app.emit("rl:session-update", sess.clone());
+                }
+            }
+            let _ = app.emit("rl:scoreboard-update", &snapshot);
+        }
+    }
+}
+
+fn reconcile_post_match_mmr<F, E>(
+    session: &Arc<Mutex<SessionState>>,
+    pl_key: PlaylistKey,
+    guid: Option<&str>,
+    pre_mmr: Option<i32>,
+    delays_ms: &[u64],
+    mut fetch_mmr: F,
+    mut on_session_updated: E,
+) -> bool
+where
+    F: FnMut(usize) -> Option<i32>,
+    E: FnMut(SessionState),
+{
+    for (attempt, &delay_ms) in delays_ms.iter().enumerate() {
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        if let Some(new_mmr) = fetch_mmr(attempt) {
+            let is_last = attempt + 1 >= delays_ms.len();
+            if !is_last && pre_mmr == Some(new_mmr) {
+                continue;
+            }
+            let updated_snapshot = {
+                let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
+                if update_session_playlist_mmr(&mut s, pl_key, new_mmr, guid, pre_mmr) {
+                    Some(s.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(snap) = updated_snapshot {
+                on_session_updated(snap);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 fn handle_stats_event(
     app: &AppHandle,
     config: &Arc<Mutex<WatcherConfig>>,
     session: &Arc<Mutex<SessionState>>,
     stats_in_match: &Arc<AtomicBool>,
     monitor_index: &Arc<AtomicI32>,
+    mmr_tx: &mpsc::Sender<MmrLookupJob>,
     event: StatsEvent,
 ) {
     match event {
@@ -771,18 +1074,38 @@ fn handle_stats_event(
                 cfg.stats_status.in_match = true;
                 cfg.stats_status.last_event = Some("MatchCreated".into());
                 cfg.active_source = "stats_api".into();
+                cfg.active_match_started = false;
             }
             stats_in_match.store(true, Ordering::SeqCst);
             emit_system_status(app, config);
         }
         StatsEvent::MatchDestroyed => {
+            // If the player left/forfeited before MatchEnded/bHasWinner arrived, infer and record
+            // the outcome (strictly deduplicated by MatchGuid) and schedule post-match MMR check.
+            let inferred_winner = {
+                let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                infer_early_leave_winner_team(
+                    cfg.active_is_online,
+                    cfg.active_is_replay,
+                    cfg.active_playlist_id,
+                    cfg.active_match_started,
+                    cfg.active_my_team_num,
+                    cfg.active_scores,
+                )
+            };
+            if let Some(winner_team) = inferred_winner {
+                try_record_stats_match_outcome(app, config, session, Some(winner_team), None);
+            }
+
             stats_in_match.store(false, Ordering::SeqCst);
             let idle = empty_idle_snapshot("Match ended — ready for next match.");
             {
                 let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+                cfg.lookup_generation = cfg.lookup_generation.wrapping_add(1);
                 cfg.stats_status.in_match = false;
                 cfg.stats_status.last_event = Some("MatchDestroyed".into());
                 cfg.active_match_guid = None;
+                cfg.active_match_started = false;
                 cfg.last_lobby_sig.clear();
                 cfg.current_players.clear();
                 cfg.active_local_pre_match_mmr = None;
@@ -807,7 +1130,15 @@ fn handle_stats_event(
             emit_system_status(app, config);
         }
         StatsEvent::UpdateState(state) => {
-            process_stats_update_state(app, config, session, stats_in_match, monitor_index, state);
+            process_stats_update_state(
+                app,
+                config,
+                session,
+                stats_in_match,
+                monitor_index,
+                mmr_tx,
+                state,
+            );
         }
     }
 }
@@ -922,7 +1253,7 @@ fn try_record_stats_match_outcome(
         ok
     };
 
-    // Fetch updated live PsyNet MMR ~3.5s after match end to capture exact +/- MMR delta
+    // Fetch updated live PsyNet MMR with extended retries (up to ~34s) to capture exact +/- MMR delta
     if recorded {
         if let Some(pid) = local_pid {
             let app_m = app.clone();
@@ -932,37 +1263,32 @@ fn try_record_stats_match_outcome(
             std::thread::Builder::new()
                 .name("rl-postmatch-mmr".into())
                 .spawn(move || {
-                    for attempt in 0..2 {
-                        std::thread::sleep(Duration::from_millis(if attempt == 0 {
-                            3500
-                        } else {
-                            4500
-                        }));
-                        let rec = lookup_player_mmr_with_id(
-                            &name_m,
-                            Some(&pid),
-                            None,
-                            &lookup_opts,
-                            true,
-                        );
-                        if let Some(pl_r) = rec.playlists.iter().find(|p| p.key == pl_key) {
-                            let new_mmr = pl_r.rating;
-                            if attempt == 0 && pre_mmr == Some(new_mmr) {
-                                continue;
+                    reconcile_post_match_mmr(
+                        &sess_m,
+                        pl_key,
+                        guid_m.as_deref(),
+                        pre_mmr,
+                        &POST_MATCH_MMR_RETRY_DELAYS_MS,
+                        |_attempt| {
+                            let rec = lookup_player_mmr_with_id(
+                                &name_m,
+                                Some(&pid),
+                                None,
+                                &lookup_opts,
+                                true,
+                            );
+                            if rec.status != "ok" {
+                                return None;
                             }
-                            let mut s = sess_m.lock().unwrap_or_else(|e| e.into_inner());
-                            if update_session_playlist_mmr(
-                                &mut s,
-                                pl_key,
-                                new_mmr,
-                                guid_m.as_deref(),
-                                pre_mmr,
-                            ) {
-                                let _ = app_m.emit("rl:session-update", s.clone());
-                            }
-                            break;
-                        }
-                    }
+                            rec.playlists
+                                .iter()
+                                .find(|p| p.key == pl_key)
+                                .map(|p| p.rating)
+                        },
+                        |updated| {
+                            let _ = app_m.emit("rl:session-update", updated);
+                        },
+                    );
                 })
                 .ok();
         }
@@ -975,6 +1301,7 @@ fn process_stats_update_state(
     session: &Arc<Mutex<SessionState>>,
     stats_in_match: &Arc<AtomicBool>,
     monitor_index: &Arc<AtomicI32>,
+    mmr_tx: &mpsc::Sender<MmrLookupJob>,
     state: LiveMatchState,
 ) {
     // Ignore practice/training/offline/workshop completely
@@ -985,13 +1312,8 @@ fn process_stats_update_state(
 
     stats_in_match.store(true, Ordering::SeqCst);
 
-    // Filter out AI bots and record verified identities
+    // Filter out AI bots (identities are deduplicated in memory on lobby changes below)
     let humans: Vec<_> = state.players.iter().filter(|p| !p.is_bot).collect();
-    for p in &humans {
-        let (_tag, clean) = split_clan_tag(&p.name);
-        remember_player_identity(&clean, &p.primary_id);
-        remember_player_identity(&p.name, &p.primary_id);
-    }
 
     // Determine which TeamNum is the local player's team (left wing)
     let my_team_num = {
@@ -1055,12 +1377,23 @@ fn process_stats_update_state(
     };
     let lobby_sig = format!("stats|{}|{}|{}", guid_key, state.playlist_id, sig_parts.join(","));
 
-    let (need_lookup, opts, existing_by_pid, prev_match_changed, boost_emit_later) = {
+    let (
+        need_lookup,
+        opts,
+        existing_by_pid,
+        prev_match_changed,
+        boost_emit_later,
+        lookup_gen,
+        need_local_pre_match_refresh,
+        local_log_snapshot,
+    ) = {
         let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
         let match_changed = cfg.active_match_guid.as_deref() != Some(guid_key.as_str());
         if match_changed {
+            cfg.lookup_generation = cfg.lookup_generation.wrapping_add(1);
             cfg.current_players.clear();
             cfg.active_local_pre_match_mmr = None;
+            cfg.active_match_started = false;
             cfg.active_player_stats.clear();
             cfg.last_boost_payload.clear();
             cfg.active_match_guid = Some(guid_key.clone());
@@ -1130,6 +1463,16 @@ fn process_stats_update_state(
         cfg.active_arena = state.arena.clone();
         cfg.active_overtime = state.is_overtime;
         cfg.active_scores = (my_team_raw.score, opp_team_raw.score);
+        if (state.time_seconds > 0 && state.time_seconds < 300)
+            || state.is_overtime
+            || my_team_raw.score > 0
+            || opp_team_raw.score > 0
+            || humans
+                .iter()
+                .any(|p| p.score > 0 || p.touches > 0 || p.goals > 0)
+        {
+            cfg.active_match_started = true;
+        }
         cfg.last_playlist = Some(state.playlist);
         cfg.stats_status.in_match = true;
         cfg.stats_status.last_event = Some("UpdateState".into());
@@ -1269,6 +1612,18 @@ fn process_stats_update_state(
 
         let boost_emit_later = boost_to_emit;
 
+        // Deduplicate known player identities in memory only when lobby composition changes
+        for p in &humans {
+            let (_tag, clean) = split_clan_tag(&p.name);
+            remember_identity_deduped(&mut cfg, &clean, &p.primary_id);
+            remember_identity_deduped(&mut cfg, &p.name, &p.primary_id);
+        }
+
+        cfg.lookup_generation = cfg.lookup_generation.wrapping_add(1);
+        let lookup_gen = cfg.lookup_generation;
+        let need_local_refresh = cfg.active_local_pre_match_mmr.is_none();
+        let local_log_snap = cfg.local_log.clone();
+
         cfg.last_lobby_sig = lobby_sig.clone();
         let existing: HashMap<String, Option<PlayerMmrRecord>> = cfg
             .current_players
@@ -1283,7 +1638,16 @@ fn process_stats_update_state(
             mmr_api_base: cfg.mmr_api_base.clone(),
             rapidapi_key: cfg.rapidapi_key.clone(),
         };
-        (true, opts, existing, match_changed, boost_emit_later)
+        (
+            true,
+            opts,
+            existing,
+            match_changed,
+            boost_emit_later,
+            lookup_gen,
+            need_local_refresh,
+            local_log_snap,
+        )
     };
 
     if let Some(bm) = boost_emit_later {
@@ -1332,7 +1696,7 @@ fn process_stats_update_state(
     };
 
     let missing_count = entries.iter().filter(|e| e.mmr.is_none()).count();
-    let mut snapshot = ScoreboardSnapshot {
+    let snapshot = ScoreboardSnapshot {
         playlist: playlist_key_to_wire(resolved_playlist),
         playlist_label: resolved_playlist.label().to_string(),
         playlist_source: "stats_api".into(),
@@ -1389,6 +1753,7 @@ fn process_stats_update_state(
     // Emit instant roster + custom club colors right away
     {
         let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.current_players = snapshot.players.clone();
         cfg.last_snapshot = Some(snapshot.clone());
     }
     let _ = app.emit("rl:scoreboard-update", &snapshot);
@@ -1397,103 +1762,42 @@ fn process_stats_update_state(
         return;
     }
 
-    // Fetch ONLY missing players in parallel (typically resolves entire lobby in ~0.3s!)
-    let to_fetch: Vec<(usize, String, Option<String>, Option<String>)> = snapshot
+    // Offload missing player MMR lookups to the dedicated background worker so the 30 Hz
+    // TCP telemetry thread never blocks on external HTTP calls or disk writes.
+    let targets: Vec<MmrLookupTarget> = snapshot
         .players
         .iter()
         .enumerate()
         .filter(|(_, p)| p.mmr.is_none())
         .map(|(i, p)| {
-            (
-                i,
-                p.lookup_name.clone(),
-                p.primary_id.clone(),
-                p.platform.clone(),
-            )
+            let is_local = local_log_snapshot
+                .matches_local_player(p.primary_id.as_deref().unwrap_or(""), &p.lookup_name);
+            MmrLookupTarget {
+                index: i,
+                lookup_name: p.lookup_name.clone(),
+                primary_id: p.primary_id.clone(),
+                platform: p.platform.clone(),
+                // Bypass 10-minute cache for the local player at match start to capture fresh pre-match MMR
+                force_refresh: is_local && need_local_pre_match_refresh,
+            }
         })
         .collect();
 
-    let results: Vec<(usize, PlayerMmrRecord)> = std::thread::scope(|s| {
-        let handles: Vec<_> = to_fetch
-            .into_iter()
-            .map(|(idx, name, pid, plat)| {
-                let opts_ref = &opts;
-                s.spawn(move || {
-                    let rec = lookup_player_mmr_with_id(
-                        &name,
-                        pid.as_deref(),
-                        plat.as_deref(),
-                        opts_ref,
-                        false,
-                    );
-                    (idx, rec)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
+    let _ = mmr_tx.send(MmrLookupJob {
+        generation: lookup_gen,
+        lobby_signature: snapshot.lobby_signature,
+        expected_match_guid: Some(guid_key),
+        resolved_playlist,
+        is_ocr: false,
+        opts,
+        targets,
     });
-
-    for (idx, rec) in results {
-        if let Some(slot) = snapshot.players.get_mut(idx) {
-            if slot.platform.is_none() {
-                slot.platform = rec.platform.clone();
-            }
-            slot.mmr = Some(rec);
-        }
-    }
-
-    let ok_count = snapshot
-        .players
-        .iter()
-        .filter(|p| p.mmr.as_ref().is_some_and(|m| m.status == "ok"))
-        .count();
-    snapshot.status_note = if ok_count == snapshot.players.len() {
-        format!("Live MMR loaded for all {} players.", ok_count)
-    } else {
-        format!("Live MMR loaded for {}/{} players.", ok_count, snapshot.players.len())
-    };
-    snapshot.scanned_at_ms = now_ms();
-
-    let local_rating = {
-        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-        let lr = snapshot.players.iter().find_map(|p| {
-            let is_local = cfg
-                .local_log
-                .matches_local_player(p.primary_id.as_deref().unwrap_or(""), &p.lookup_name);
-            if !is_local {
-                return None;
-            }
-            p.mmr
-                .as_ref()?
-                .playlists
-                .iter()
-                .find(|pl| pl.key == resolved_playlist)
-                .map(|pl| pl.rating)
-        });
-        if let Some(r) = lr {
-            if cfg.active_local_pre_match_mmr.is_none() {
-                cfg.active_local_pre_match_mmr = Some(r);
-            }
-        }
-        cfg.current_players = snapshot.players.clone();
-        cfg.last_snapshot = Some(snapshot.clone());
-        lr
-    };
-    if let Some(r) = local_rating {
-        let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
-        if update_session_playlist_mmr(&mut sess, resolved_playlist, r, None, None) {
-            let _ = app.emit("rl:session-update", sess.clone());
-        }
-    }
-    let _ = app.emit("rl:scoreboard-update", &snapshot);
 }
 
 fn emit_and_merge_ocr_scoreboard(
     app: &AppHandle,
     config: &Arc<Mutex<WatcherConfig>>,
+    mmr_tx: &mpsc::Sender<MmrLookupJob>,
     parsed: ParsedScoreboard,
     opts: LookupOptions,
     left_hex: Option<String>,
@@ -1542,7 +1846,7 @@ fn emit_and_merge_ocr_scoreboard(
         right_team.primary_color = hex;
     }
 
-    let mut snapshot = ScoreboardSnapshot {
+    let snapshot = ScoreboardSnapshot {
         playlist: playlist_key_to_wire(parsed.playlist),
         playlist_label: parsed.playlist_label.clone(),
         playlist_source: parsed.playlist_source.clone(),
@@ -1561,74 +1865,269 @@ fn emit_and_merge_ocr_scoreboard(
             parsed.players.len()
         ),
     };
+
+    let (lookup_gen, expected_guid) = {
+        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.lookup_generation = cfg.lookup_generation.wrapping_add(1);
+        cfg.current_players = snapshot.players.clone();
+        cfg.last_snapshot = Some(snapshot.clone());
+        (cfg.lookup_generation, cfg.active_match_guid.clone())
+    };
     let _ = app.emit("rl:scoreboard-update", &snapshot);
 
-    let to_fetch: Vec<(usize, String, Option<String>, Option<String>)> = snapshot
+    let targets: Vec<MmrLookupTarget> = snapshot
         .players
         .iter()
         .enumerate()
         .filter(|(_, p)| p.mmr.is_none())
-        .map(|(i, p)| {
-            (
-                i,
-                p.lookup_name.clone(),
-                p.primary_id.clone(),
-                p.platform.clone(),
-            )
+        .map(|(i, p)| MmrLookupTarget {
+            index: i,
+            lookup_name: p.lookup_name.clone(),
+            primary_id: p.primary_id.clone(),
+            platform: p.platform.clone(),
+            force_refresh: false,
         })
         .collect();
 
-    let results: Vec<(usize, PlayerMmrRecord)> = std::thread::scope(|s| {
-        let handles: Vec<_> = to_fetch
-            .into_iter()
-            .map(|(idx, name, pid, plat)| {
-                let opts_ref = &opts;
-                s.spawn(move || {
-                    let rec = lookup_player_mmr_with_id(
-                        &name,
-                        pid.as_deref(),
-                        plat.as_deref(),
-                        opts_ref,
-                        false,
-                    );
-                    (idx, rec)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
-    });
+    if targets.is_empty() {
+        return;
+    }
 
-    for (idx, rec) in results {
-        if let Some(slot) = snapshot.players.get_mut(idx) {
-            if slot.platform.is_none() {
-                slot.platform = rec.platform.clone();
-            }
-            if slot.primary_id.is_none() {
-                slot.primary_id = rec.primary_id.clone();
-            }
-            slot.mmr = Some(rec);
+    let _ = mmr_tx.send(MmrLookupJob {
+        generation: lookup_gen,
+        lobby_signature: snapshot.lobby_signature,
+        expected_match_guid: expected_guid,
+        resolved_playlist: parsed.playlist,
+        is_ocr: true,
+        opts,
+        targets,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mmr::PlaylistRating;
+
+    fn sample_mmr_record(name: &str, pid: &str, rating: i32) -> PlayerMmrRecord {
+        PlayerMmrRecord {
+            lookup_name: name.into(),
+            primary_id: Some(pid.into()),
+            platform: Some("steam".into()),
+            status: "ok".into(),
+            error: None,
+            provider: Some("psynet_live".into()),
+            playlists: vec![PlaylistRating {
+                key: PlaylistKey::Ranked2v2,
+                name: "Ranked Doubles 2v2".into(),
+                rating,
+                tier_name: "Champion II".into(),
+                division_name: "Division I".into(),
+                peak_rating: Some(rating),
+                peak_source: Some("observed".into()),
+                matches_played: None,
+                win_streak: None,
+            }],
+            fetched_at_sec: 1000,
+            from_cache: false,
         }
     }
 
-    let ok_count = snapshot
-        .players
-        .iter()
-        .filter(|p| p.mmr.as_ref().is_some_and(|m| m.status == "ok"))
-        .count();
-    snapshot.status_note = if ok_count == snapshot.players.len() {
-        format!("Live MMR loaded for all {} players.", ok_count)
-    } else {
-        format!("Loaded {}/{} players (enable Stats API for instant 100% IDs).", ok_count, snapshot.players.len())
-    };
-    snapshot.scanned_at_ms = now_ms();
-
-    {
-        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-        cfg.current_players = snapshot.players.clone();
-        cfg.last_snapshot = Some(snapshot.clone());
+    fn sample_snapshot(sig: &str, guid: Option<&str>) -> ScoreboardSnapshot {
+        ScoreboardSnapshot {
+            playlist: "ranked_2v2".into(),
+            playlist_label: "Competitive 2v2".into(),
+            playlist_source: "stats_api".into(),
+            header_text: "Competitive 2v2".into(),
+            lobby_signature: sig.into(),
+            match_guid: guid.map(str::to_string),
+            arena: Some("Mannfield".into()),
+            left_team: default_left_theme(),
+            right_team: default_right_theme(),
+            in_match: true,
+            scanned_at_ms: 1000,
+            players: vec![PlayerLiveEntry {
+                raw_name: "Soulzz".into(),
+                lookup_name: "Soulzz".into(),
+                primary_id: Some("Steam|76561198025202947|0".into()),
+                platform: Some("steam".into()),
+                clan_tag: None,
+                team: "blue".into(),
+                confidence: 1.0,
+                mmr: None,
+            }],
+            status_note: "Fetching...".into(),
+        }
     }
-    let _ = app.emit("rl:scoreboard-update", &snapshot);
+
+    #[test]
+    fn discards_stale_background_mmr_results_when_lobby_or_guid_changes() {
+        let mut cfg = WatcherConfig::default();
+        cfg.local_log.local_primary_id = Some("Steam|76561198025202947|0".into());
+        cfg.lookup_generation = 2;
+        cfg.last_lobby_sig = "stats|GUID-2|11|0:steam|76561198025202947|0".into();
+        cfg.active_match_guid = Some("GUID-2".into());
+        cfg.last_snapshot = Some(sample_snapshot(&cfg.last_lobby_sig, Some("GUID-2")));
+
+        // Stale job from GUID-1 / generation 1 must be discarded
+        let stale_job = MmrLookupJob {
+            generation: 1,
+            lobby_signature: "stats|GUID-1|11|0:steam|76561198025202947|0".into(),
+            expected_match_guid: Some("GUID-1".into()),
+            resolved_playlist: PlaylistKey::Ranked2v2,
+            is_ocr: false,
+            opts: LookupOptions::default(),
+            targets: vec![],
+        };
+        let rec = sample_mmr_record("Soulzz", "Steam|76561198025202947|0", 1200);
+        assert!(apply_mmr_lookup_results(&mut cfg, &stale_job, vec![(0, rec.clone())]).is_none());
+        assert_eq!(cfg.active_local_pre_match_mmr, None);
+
+        // Current job for GUID-2 / generation 2 commits cleanly and preserves live score updates
+        cfg.last_snapshot.as_mut().unwrap().left_team.score = Some(2);
+        let current_job = MmrLookupJob {
+            generation: 2,
+            lobby_signature: cfg.last_lobby_sig.clone(),
+            expected_match_guid: Some("GUID-2".into()),
+            resolved_playlist: PlaylistKey::Ranked2v2,
+            is_ocr: false,
+            opts: LookupOptions::default(),
+            targets: vec![],
+        };
+        let (committed, local_rating) =
+            apply_mmr_lookup_results(&mut cfg, &current_job, vec![(0, rec)])
+                .expect("current job should commit");
+        assert_eq!(local_rating, Some(1200));
+        assert_eq!(cfg.active_local_pre_match_mmr, Some(1200));
+        assert_eq!(committed.left_team.score, Some(2));
+        assert!(committed.players[0].mmr.is_some());
+    }
+
+    #[test]
+    fn post_match_reconciliation_retries_past_8s_until_psynet_settles() {
+        // Verify production schedule covers > 30 seconds
+        let total_ms: u64 = POST_MATCH_MMR_RETRY_DELAYS_MS.iter().sum();
+        assert!(
+            total_ms >= 30_000,
+            "Expected retry schedule >= 30s, got {total_ms}ms"
+        );
+
+        let session = Arc::new(Mutex::new(SessionState::default()));
+        {
+            let mut s = session.lock().unwrap();
+            assert!(record_match_result_detailed(
+                &mut s,
+                PlaylistKey::Ranked2v2,
+                true,
+                Some("GUID-LAG-1"),
+                Some(3),
+                Some(2),
+                Some("DFH"),
+                false,
+                vec![],
+                false,
+            ));
+        }
+
+        // Simulate PsyNet lagging for 4 attempts (returning stale pre-match MMR 1200),
+        // then settling at 1209 on attempt 4 (5th check, corresponding to ~26s).
+        let mut attempts_seen = 0usize;
+        let mut emissions = 0usize;
+        let zero_delays = [0u64; 6];
+        let ok = reconcile_post_match_mmr(
+            &session,
+            PlaylistKey::Ranked2v2,
+            Some("GUID-LAG-1"),
+            Some(1200),
+            &zero_delays,
+            |attempt| {
+                attempts_seen += 1;
+                if attempt < 4 {
+                    Some(1200)
+                } else {
+                    Some(1209)
+                }
+            },
+            |_updated| {
+                emissions += 1;
+            },
+        );
+
+        assert!(ok);
+        assert_eq!(attempts_seen, 5);
+        assert_eq!(emissions, 1);
+        let s = session.lock().unwrap();
+        assert_eq!(s.records["ranked_2v2"].mmr_delta, 9);
+        assert_eq!(s.recent_matches[0].mmr_delta, Some(9));
+    }
+
+    #[test]
+    fn infers_early_leave_outcomes_accurately() {
+        // Ahead on early leave -> local team wins
+        assert_eq!(
+            infer_early_leave_winner_team(true, false, 11, true, 0, (3, 1)),
+            Some(0)
+        );
+        assert_eq!(
+            infer_early_leave_winner_team(true, false, 11, true, 1, (2, 0)),
+            Some(1)
+        );
+        // Behind on early leave -> opponent team wins
+        assert_eq!(
+            infer_early_leave_winner_team(true, false, 11, true, 0, (1, 4)),
+            Some(1)
+        );
+        // Tied early leave after kickoff -> counts as loss (opponent wins)
+        assert_eq!(
+            infer_early_leave_winner_team(true, false, 11, true, 0, (1, 1)),
+            Some(1)
+        );
+        // Cancelled pre-kickoff match -> ignored
+        assert_eq!(
+            infer_early_leave_winner_team(true, false, 11, false, 0, (0, 0)),
+            None
+        );
+        // Replay / offline / private playlist -> ignored
+        assert_eq!(
+            infer_early_leave_winner_team(true, true, 11, true, 0, (2, 1)),
+            None
+        );
+        assert_eq!(
+            infer_early_leave_winner_team(false, false, 11, true, 0, (2, 1)),
+            None
+        );
+        assert_eq!(
+            infer_early_leave_winner_team(true, false, 6, true, 0, (2, 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn resolves_local_team_for_ocr_banner_attribution() {
+        let mut cfg = WatcherConfig::default();
+        cfg.local_log.local_player_name = Some("Space Pilot".into());
+        cfg.current_players = vec![
+            PlayerLiveEntry {
+                raw_name: "BlueMate".into(),
+                lookup_name: "BlueMate".into(),
+                primary_id: None,
+                platform: None,
+                clan_tag: None,
+                team: "blue".into(),
+                confidence: 0.95,
+                mmr: None,
+            },
+            PlayerLiveEntry {
+                raw_name: "[KRZY] Space Pilot".into(),
+                lookup_name: "Space Pilot".into(),
+                primary_id: None,
+                platform: None,
+                clan_tag: Some("KRZY".into()),
+                team: "orange".into(),
+                confidence: 0.95,
+                mmr: None,
+            },
+        ];
+        assert_eq!(resolve_local_team(&cfg), Some(TeamSide::Orange));
+    }
 }
