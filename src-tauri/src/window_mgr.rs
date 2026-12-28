@@ -130,6 +130,11 @@ pub fn set_window_opacity(_win: &WebviewWindow, opacity: f64) -> f64 {
     opacity.clamp(0.4, 1.0)
 }
 
+#[cfg(not(windows))]
+pub fn set_window_opacity(_win: &WebviewWindow, opacity: f64) -> f64 {
+    opacity.clamp(0.4, 1.0)
+}
+
 #[cfg(windows)]
 pub fn set_window_non_activating(win: &WebviewWindow, non_activating: bool) {
     if let Some(hwnd) = get_hwnd(win) {
@@ -219,6 +224,26 @@ pub fn make_toast_non_activating(win: &WebviewWindow) {
             );
         }
     }
+}
+
+#[cfg(not(windows))]
+pub fn set_window_click_through(win: &WebviewWindow, enabled: bool) {
+    let _ = win.set_ignore_cursor_events(enabled);
+}
+
+#[cfg(not(windows))]
+pub fn set_window_capture_protection(_win: &WebviewWindow, _enabled: bool) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn set_window_topmost(win: &WebviewWindow, enabled: bool) {
+    let _ = win.set_always_on_top(enabled);
+}
+
+#[cfg(not(windows))]
+pub fn make_toast_non_activating(win: &WebviewWindow) {
+    let _ = win.set_ignore_cursor_events(true);
 }
 
 #[cfg(windows)]
