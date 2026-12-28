@@ -159,14 +159,10 @@ export interface BoostDisplay {
   boosting: boolean;
 }
 
-export function formatBoostDisplay(
-  boostByPid: Record<string, PlayerBoostState>,
-  primaryId: string | null | undefined,
-  enabled: boolean,
+export function formatBoostState(
+  state: PlayerBoostState | undefined,
   options?: { boostingGlow?: boolean },
 ): BoostDisplay | null {
-  if (!enabled || !primaryId) return null;
-  const state = boostByPid[primaryId.toLowerCase()];
   if (!state) return null;
 
   const pct = Math.max(0, Math.min(100, state.boost));
@@ -201,4 +197,14 @@ export function formatBoostDisplay(
     demolished: state.demolished,
     boosting: state.boosting,
   };
+}
+
+export function formatBoostDisplay(
+  boostByPid: Record<string, PlayerBoostState>,
+  primaryId: string | null | undefined,
+  enabled: boolean,
+  options?: { boostingGlow?: boolean },
+): BoostDisplay | null {
+  if (!enabled || !primaryId) return null;
+  return formatBoostState(boostByPid[primaryId.toLowerCase()], options);
 }

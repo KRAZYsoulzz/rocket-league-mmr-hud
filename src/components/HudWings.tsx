@@ -1,8 +1,10 @@
+import { memo } from 'react';
 import { Flame, Maximize2 } from 'lucide-react';
+import { usePlayerBoost } from '../lib/boostStore';
 import { buildWingSurfaceStyle } from '../lib/colors';
 import {
   DEFAULT_HOTKEYS,
-  formatBoostDisplay,
+  formatBoostState,
   resolveSessionDisplay,
   resolveSpecialModePlaylists,
 } from '../lib/hudViewModel';
@@ -14,7 +16,6 @@ import {
 } from '../lib/playlists';
 import type {
   AppSettings,
-  PlayerBoostState,
   PlayerLiveEntry,
   PlaylistKey,
   ScoreboardSnapshot,
@@ -23,11 +24,70 @@ import type {
 } from '../lib/types';
 import { PlatformBadge } from './PlatformBadge';
 
+export const HudBoostBadge = memo(function HudBoostBadge({
+  primaryId,
+  enabled,
+  isSolo,
+  isDuo,
+}: {
+  primaryId?: string | null;
+  enabled: boolean;
+  isSolo: boolean;
+  isDuo: boolean;
+}) {
+  const boostState = usePlayerBoost(primaryId, enabled);
+  const boost = formatBoostState(boostState, { boostingGlow: true });
+  if (!boost) return null;
+
+  return (
+    <span
+      className={`font-mono-num font-bold whitespace-nowrap shrink-0 tabular-nums ${
+        isSolo
+          ? 'text-[12.5px] min-w-[28px]'
+          : isDuo
+            ? 'text-[11px] min-w-[24px]'
+            : 'text-[10px] min-w-[22px]'
+      } ${boost.textClass}`}
+      title={boost.title}
+    >
+      {boost.label}
+    </span>
+  );
+});
+
+export const HudBoostBar = memo(function HudBoostBar({
+  primaryId,
+  enabled,
+  isSolo,
+  align,
+}: {
+  primaryId?: string | null;
+  enabled: boolean;
+  isSolo: boolean;
+  align: 'left' | 'right';
+}) {
+  const boostState = usePlayerBoost(primaryId, enabled);
+  const boost = formatBoostState(boostState, { boostingGlow: true });
+  if (!boost) return null;
+
+  return (
+    <div
+      className={`w-full rounded-full bg-white/12 overflow-hidden flex ${
+        isSolo ? 'h-[4px]' : 'h-[3px]'
+      } ${align === 'left' ? 'justify-end' : 'justify-start'}`}
+    >
+      <div
+        className={`h-full rounded-full transition-[width] duration-75 ease-linear ${boost.barClass}`}
+        style={{ width: `${boost.widthPct}%` }}
+      />
+    </div>
+  );
+});
+
 interface HudWingsProps {
   inDesktop: boolean;
   settings: AppSettings;
   snapshot: ScoreboardSnapshot;
-  boostByPid: Record<string, PlayerBoostState>;
   session: SessionState;
   telemetry: SystemTelemetryStatus | null;
   activePlaylist: PlaylistKey;
@@ -40,7 +100,6 @@ export function HudWings({
   inDesktop,
   settings,
   snapshot,
-  boostByPid,
   session,
   telemetry,
   activePlaylist,
@@ -144,23 +203,14 @@ export function HudWings({
       </span>
     );
 
-    const boost = formatBoostDisplay(boostByPid, p.primaryId, settings.showBoost, {
-      boostingGlow: true,
-    });
-    const boostNumEl = boost ? (
-      <span
-        className={`font-mono-num font-bold whitespace-nowrap shrink-0 tabular-nums ${
-          isSolo
-            ? 'text-[12.5px] min-w-[28px]'
-            : isDuo
-              ? 'text-[11px] min-w-[24px]'
-              : 'text-[10px] min-w-[22px]'
-        } ${boost.textClass}`}
-        title={boost.title}
-      >
-        {boost.label}
-      </span>
-    ) : null;
+    const boostNumEl = (
+      <HudBoostBadge
+        primaryId={p.primaryId}
+        enabled={settings.showBoost}
+        isSolo={isSolo}
+        isDuo={isDuo}
+      />
+    );
 
     return (
       <div
@@ -190,18 +240,12 @@ export function HudWings({
             </>
           )}
         </div>
-        {boost && (
-          <div
-            className={`w-full rounded-full bg-white/12 overflow-hidden flex ${
-              isSolo ? 'h-[4px]' : 'h-[3px]'
-            } ${align === 'left' ? 'justify-end' : 'justify-start'}`}
-          >
-            <div
-              className={`h-full rounded-full transition-[width] duration-75 ease-linear ${boost.barClass}`}
-              style={{ width: `${boost.widthPct}%` }}
-            />
-          </div>
-        )}
+        <HudBoostBar
+          primaryId={p.primaryId}
+          enabled={settings.showBoost}
+          isSolo={isSolo}
+          align={align}
+        />
       </div>
     );
   };

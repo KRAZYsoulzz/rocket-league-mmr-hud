@@ -1,7 +1,9 @@
+import { memo } from 'react';
 import { Flame, Layers, Settings, Trophy } from 'lucide-react';
+import { usePlayerBoost } from '../lib/boostStore';
 import { buildClubPalette } from '../lib/colors';
 import {
-  formatBoostDisplay,
+  formatBoostState,
   resolveSessionDisplay,
   resolveSpecialModePlaylists,
 } from '../lib/hudViewModel';
@@ -14,7 +16,6 @@ import {
 } from '../lib/playlists';
 import type {
   AppSettings,
-  PlayerBoostState,
   PlayerLiveEntry,
   PlaylistKey,
   ScoreboardSnapshot,
@@ -26,11 +27,36 @@ import { CompPlaylistToggles } from './CompPlaylistToggles';
 import { PlatformBadge } from './PlatformBadge';
 import { RankEmblem } from './RankEmblem';
 
+export const DashboardBoostBar = memo(function DashboardBoostBar({
+  primaryId,
+  enabled,
+}: {
+  primaryId?: string | null;
+  enabled: boolean;
+}) {
+  const boostState = usePlayerBoost(primaryId, enabled);
+  const boost = formatBoostState(boostState);
+  if (!boost) return null;
+
+  return (
+    <div className="flex items-center gap-2 pt-0.5">
+      <div className="flex-1 h-[5px] rounded-full bg-white/12 overflow-hidden">
+        <div
+          className={`h-full rounded-full transition-[width] duration-75 ease-linear ${boost.barClass}`}
+          style={{ width: `${boost.widthPct}%` }}
+        />
+      </div>
+      <span className="font-mono-num text-[11px] font-bold text-amber-200 min-w-[26px] text-right tabular-nums">
+        {boost.label}
+      </span>
+    </div>
+  );
+});
+
 interface DashboardViewProps {
   settings: AppSettings;
   updateSettings: (patch: Partial<AppSettings>) => void;
   snapshot: ScoreboardSnapshot;
-  boostByPid: Record<string, PlayerBoostState>;
   session: SessionState;
   telemetry: SystemTelemetryStatus | null;
   activePlaylist: PlaylistKey;
@@ -43,7 +69,6 @@ export function DashboardView({
   settings,
   updateSettings,
   snapshot,
-  boostByPid,
   session,
   telemetry,
   activePlaylist,
@@ -122,7 +147,6 @@ export function DashboardView({
         ) : (
           players.map((p) => {
             const r = getRatingForPlaylist(p.mmr?.playlists, primaryDisplayPlaylist);
-            const boost = formatBoostDisplay(boostByPid, p.primaryId, settings.showBoost);
 
             return (
               <div
@@ -215,19 +239,7 @@ export function DashboardView({
                   </div>
                 </div>
 
-                {boost && (
-                  <div className="flex items-center gap-2 pt-0.5">
-                    <div className="flex-1 h-[5px] rounded-full bg-white/12 overflow-hidden">
-                      <div
-                        className={`h-full rounded-full transition-[width] duration-75 ease-linear ${boost.barClass}`}
-                        style={{ width: `${boost.widthPct}%` }}
-                      />
-                    </div>
-                    <span className="font-mono-num text-[11px] font-bold text-amber-200 min-w-[26px] text-right tabular-nums">
-                      {boost.label}
-                    </span>
-                  </div>
-                )}
+                <DashboardBoostBar primaryId={p.primaryId} enabled={settings.showBoost} />
               </div>
             );
           })
