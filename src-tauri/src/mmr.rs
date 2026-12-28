@@ -10,8 +10,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MMR_API_BASE: &str = "https://mmr.kmdw.dev";
+const DEFAULT_RAPIDAPI_BASE: &str = "https://rocket-league1.p.rapidapi.com";
 const DEFAULT_CACHE_TTL_SECS: u64 = 10 * 60;
 const NEGATIVE_CACHE_TTL_SECS: u64 = 90;
+const SECONDARY_HTTP_TIMEOUT_SECS: u64 = 3;
 
 const RANK_NAMES: [&str; 23] = [
     "Unranked",
@@ -78,10 +80,37 @@ pub struct LookupOptions {
     pub rapidapi_key: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct RapidApiNegativeEntry {
+    status: String,
+    error: String,
+    recorded_at_sec: u64,
+}
+
+#[derive(Debug, Default)]
+struct RapidApiNegativeCache {
+    /// Keyed by trimmed RapidAPI key for 401/403/429 responses.
+    key_cooldowns: HashMap<String, RapidApiNegativeEntry>,
+    /// Keyed by `(trimmed_api_key, lowercase_trimmed_target)` for `not_found` and transport failures.
+    target_cooldowns: HashMap<(String, String), RapidApiNegativeEntry>,
+}
+
+impl RapidApiNegativeCache {
+    fn clear(&mut self) {
+        self.key_cooldowns.clear();
+        self.target_cooldowns.clear();
+    }
+}
+
 static CACHE: OnceLock<Mutex<HashMap<String, PlayerMmrRecord>>> = OnceLock::new();
 static PEAKS: OnceLock<Mutex<HashMap<String, HashMap<String, i32>>>> = OnceLock::new();
 static KNOWN_PLAYERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static RAPIDAPI_NEG_CACHE: OnceLock<Mutex<RapidApiNegativeCache>> = OnceLock::new();
 static HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+static ENRICHMENT_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+#[cfg(test)]
+static RAPIDAPI_BASE_OVERRIDE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 fn http_agent() -> &'static ureq::Agent {
     HTTP_AGENT.get_or_init(|| {
@@ -91,6 +120,35 @@ fn http_agent() -> &'static ureq::Agent {
             .timeout(Duration::from_secs(8))
             .build()
     })
+}
+
+fn enrichment_http_agent() -> &'static ureq::Agent {
+    ENRICHMENT_HTTP_AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout_read(Duration::from_secs(SECONDARY_HTTP_TIMEOUT_SECS))
+            .timeout(Duration::from_secs(SECONDARY_HTTP_TIMEOUT_SECS))
+            .build()
+    })
+}
+
+fn rapidapi_negative_cache() -> &'static Mutex<RapidApiNegativeCache> {
+    RAPIDAPI_NEG_CACHE.get_or_init(|| Mutex::new(RapidApiNegativeCache::default()))
+}
+
+fn rapidapi_base_url() -> String {
+    #[cfg(test)]
+    {
+        if let Some(override_base) = RAPIDAPI_BASE_OVERRIDE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return override_base.trim_end_matches('/').to_string();
+        }
+    }
+    DEFAULT_RAPIDAPI_BASE.to_string()
 }
 
 fn now_sec() -> u64 {
@@ -469,7 +527,7 @@ pub fn resolve_steam_vanity_to_id64(input: &str) -> Option<String> {
         "https://steamcommunity.com/id/{}/?xml=1",
         encode_uri_component(vanity)
     );
-    let resp = http_agent()
+    let resp = enrichment_http_agent()
         .get(&url)
         .set("User-Agent", "ScoreWings-RL-MMR-HUD/2.0")
         .call()
@@ -608,16 +666,40 @@ fn query_mmr_api_v2(base_url: &str, primary_id: &str) -> Result<Vec<PlaylistRati
 }
 
 fn query_rapidapi_ranks(player_query: &str, rapidapi_key: &str) -> Result<Vec<PlaylistRating>, (String, String)> {
+    let trimmed_query = player_query.trim();
+    let trimmed_key = rapidapi_key.trim();
+    let target_key = (trimmed_key.to_string(), trimmed_query.to_ascii_lowercase());
+    let now = now_sec();
+
+    {
+        let mut neg = rapidapi_negative_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = neg.key_cooldowns.get(trimmed_key) {
+            if now.saturating_sub(entry.recorded_at_sec) < NEGATIVE_CACHE_TTL_SECS {
+                return Err((entry.status.clone(), entry.error.clone()));
+            }
+            neg.key_cooldowns.remove(trimmed_key);
+        }
+        if let Some(entry) = neg.target_cooldowns.get(&target_key) {
+            if now.saturating_sub(entry.recorded_at_sec) < NEGATIVE_CACHE_TTL_SECS {
+                return Err((entry.status.clone(), entry.error.clone()));
+            }
+            neg.target_cooldowns.remove(&target_key);
+        }
+    }
+
     let url = format!(
-        "https://rocket-league1.p.rapidapi.com/ranks/{}",
-        encode_uri_component(player_query.trim())
+        "{}/ranks/{}",
+        rapidapi_base_url(),
+        encode_uri_component(trimmed_query)
     );
-    match http_agent()
+    match enrichment_http_agent()
         .get(&url)
         .set("Accept", "application/json")
         .set("Accept-Encoding", "identity")
         .set("User-Agent", "ScoreWings-RL-MMR-HUD/2.0")
-        .set("X-RapidAPI-Key", rapidapi_key.trim())
+        .set("X-RapidAPI-Key", trimmed_key)
         .set("X-RapidAPI-Host", "rocket-league1.p.rapidapi.com")
         .call()
     {
@@ -625,23 +707,80 @@ fn query_rapidapi_ranks(player_query: &str, rapidapi_key: &str) -> Result<Vec<Pl
             Ok(val) => {
                 let playlists = parse_rapidapi_ranks_json(&val);
                 if playlists.is_empty() {
-                    Err(("not_found".into(), format!("No RapidAPI profile found for '{player_query}'")))
+                    let err: (String, String) = (
+                        "not_found".into(),
+                        format!("No RapidAPI profile found for '{player_query}'"),
+                    );
+                    let mut neg = rapidapi_negative_cache()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    neg.target_cooldowns.insert(
+                        target_key,
+                        RapidApiNegativeEntry {
+                            status: err.0.clone(),
+                            error: err.1.clone(),
+                            recorded_at_sec: now_sec(),
+                        },
+                    );
+                    Err(err)
                 } else {
                     Ok(playlists)
                 }
             }
             Err(e) => Err(("error".into(), format!("Invalid RapidAPI response: {e}"))),
         },
-        Err(ureq::Error::Status(401 | 403, _)) => Err((
-            "needs_id_or_key".into(),
-            "RapidAPI key rejected (401/403). Verify key & subscription in Settings.".into(),
-        )),
-        Err(ureq::Error::Status(429, _)) => Err((
-            "rate_limited".into(),
-            "RapidAPI quota/rate limit reached.".into(),
-        )),
+        Err(ureq::Error::Status(401 | 403, _)) => {
+            let err: (String, String) = (
+                "needs_id_or_key".into(),
+                "RapidAPI key rejected (401/403). Verify key & subscription in Settings.".into(),
+            );
+            let mut neg = rapidapi_negative_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            neg.key_cooldowns.insert(
+                trimmed_key.to_string(),
+                RapidApiNegativeEntry {
+                    status: err.0.clone(),
+                    error: err.1.clone(),
+                    recorded_at_sec: now_sec(),
+                },
+            );
+            Err(err)
+        }
+        Err(ureq::Error::Status(429, _)) => {
+            let err: (String, String) = (
+                "rate_limited".into(),
+                "RapidAPI quota/rate limit reached.".into(),
+            );
+            let mut neg = rapidapi_negative_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            neg.key_cooldowns.insert(
+                trimmed_key.to_string(),
+                RapidApiNegativeEntry {
+                    status: err.0.clone(),
+                    error: err.1.clone(),
+                    recorded_at_sec: now_sec(),
+                },
+            );
+            Err(err)
+        }
         Err(ureq::Error::Status(code, _)) => Err(("error".into(), format!("RapidAPI HTTP {code}"))),
-        Err(ureq::Error::Transport(t)) => Err(("error".into(), format!("RapidAPI network error: {t}"))),
+        Err(ureq::Error::Transport(t)) => {
+            let err: (String, String) = ("error".into(), format!("RapidAPI network error: {t}"));
+            let mut neg = rapidapi_negative_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            neg.target_cooldowns.insert(
+                target_key,
+                RapidApiNegativeEntry {
+                    status: err.0.clone(),
+                    error: err.1.clone(),
+                    recorded_at_sec: now_sec(),
+                },
+            );
+            Err(err)
+        }
     }
 }
 
@@ -727,30 +866,43 @@ pub fn lookup_player_mmr_with_id(
         resolved_pid.clone().unwrap_or_default()
     };
 
+    let mut precomputed_rapid_res: Option<Result<Vec<PlaylistRating>, (String, String)>> = None;
+
     // 1. Primary path: Live PsyNet MMR via mmr-api-v2 (zero API key, ~250ms, exact cross-platform ID!)
     if let Some(ref pid) = resolved_pid {
-        match query_mmr_api_v2(api_base, pid) {
+        let (psynet_res, rapid_res) = if let Some(rkey) = rapid_key {
+            let rapid_target = if !clean_name.is_empty() && !clean_name.contains('|') {
+                clean_name
+            } else {
+                pid.split('|').nth(1).unwrap_or(pid)
+            };
+            std::thread::scope(|s| {
+                let rapid_handle = s.spawn(|| query_rapidapi_ranks(rapid_target, rkey));
+                let psynet = query_mmr_api_v2(api_base, pid);
+                let rapid = rapid_handle
+                    .join()
+                    .unwrap_or_else(|_| Err(("error".into(), "RapidAPI worker panicked".into())));
+                (psynet, Some(rapid))
+            })
+        } else {
+            (query_mmr_api_v2(api_base, pid), None)
+        };
+
+        match psynet_res {
             Ok(mut playlists) => {
                 // Optional enrichment: if user added a RapidAPI key, merge external all-time Peak / GP / Streak
-                if let Some(rkey) = rapid_key {
-                    let rapid_target = if !clean_name.is_empty() && !clean_name.contains('|') {
-                        clean_name
-                    } else {
-                        pid.split('|').nth(1).unwrap_or(pid)
-                    };
-                    if let Ok(extra) = query_rapidapi_ranks(rapid_target, rkey) {
-                        for pl in playlists.iter_mut() {
-                            if let Some(ext) = extra.iter().find(|e| e.key == pl.key) {
-                                if ext.peak_rating.is_some() {
-                                    pl.peak_rating = ext.peak_rating;
-                                    pl.peak_source = Some("tracker".into());
-                                }
-                                if pl.matches_played.is_none() {
-                                    pl.matches_played = ext.matches_played;
-                                }
-                                if pl.win_streak.is_none() {
-                                    pl.win_streak = ext.win_streak;
-                                }
+                if let Some(Ok(extra)) = rapid_res {
+                    for pl in playlists.iter_mut() {
+                        if let Some(ext) = extra.iter().find(|e| e.key == pl.key) {
+                            if ext.peak_rating.is_some() {
+                                pl.peak_rating = ext.peak_rating;
+                                pl.peak_source = Some("tracker".into());
+                            }
+                            if pl.matches_played.is_none() {
+                                pl.matches_played = ext.matches_played;
+                            }
+                            if pl.win_streak.is_none() {
+                                pl.win_streak = ext.win_streak;
                             }
                         }
                     }
@@ -775,7 +927,7 @@ pub fn lookup_player_mmr_with_id(
                 return rec;
             }
             Err((st, err)) => {
-                // If RapidAPI is configured and PsyNet lookup failed, fall through to RapidAPI
+                // If RapidAPI is configured and PsyNet lookup failed, reuse the already-completed RapidAPI result
                 if rapid_key.is_none() {
                     let rec = PlayerMmrRecord {
                         lookup_name: label_name,
@@ -793,13 +945,16 @@ pub fn lookup_player_mmr_with_id(
                     persist_cache(&guard);
                     return rec;
                 }
+                precomputed_rapid_res = rapid_res;
             }
         }
     }
 
     // 2. Secondary path: Optional RapidAPI (`rocket-league1.p.rapidapi.com`) for unseen Epic/PSN/Xbox display names
     if let Some(rkey) = rapid_key {
-        match query_rapidapi_ranks(clean_name, rkey) {
+        let rapid_fallback =
+            precomputed_rapid_res.unwrap_or_else(|| query_rapidapi_ranks(clean_name, rkey));
+        match rapid_fallback {
             Ok(mut playlists) => {
                 let peak_key = resolved_pid.as_deref().unwrap_or(clean_name);
                 apply_and_persist_peaks(peak_key, &mut playlists);
@@ -880,6 +1035,10 @@ pub fn clear_cache() {
     let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
     guard.clear();
     persist_cache(&guard);
+    let mut rapid_guard = rapidapi_negative_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    rapid_guard.clear();
 }
 
 #[cfg(test)]
@@ -1014,5 +1173,366 @@ mod tests {
             vanity.primary_id.as_deref(),
             Some("Steam|76561198025202947|0")
         );
+    }
+
+    static MOCK_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+    struct RapidApiOverrideGuard;
+
+    impl RapidApiOverrideGuard {
+        fn set(base_url: String) -> Self {
+            *RAPIDAPI_BASE_OVERRIDE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(base_url);
+            Self
+        }
+    }
+
+    impl Drop for RapidApiOverrideGuard {
+        fn drop(&mut self) {
+            *RAPIDAPI_BASE_OVERRIDE
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    struct MockHttpServer {
+        base_url: String,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        addr: std::net::SocketAddr,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl MockHttpServer {
+        fn start<F>(handler: F) -> Self
+        where
+            F: Fn(usize, &str) -> (u16, String, Duration) + Send + Sync + 'static,
+        {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::Arc;
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock TcpListener");
+            let addr = listener.local_addr().expect("mock local_addr");
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits_bg = Arc::clone(&hits);
+            let stop_bg = Arc::clone(&stop);
+            let handler = Arc::new(handler);
+
+            let handle = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else {
+                        break;
+                    };
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let hits_req = Arc::clone(&hits_bg);
+                    let handler_req = Arc::clone(&handler);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+                        let count = hits_req.fetch_add(1, Ordering::SeqCst) + 1;
+                        let (status, body, delay) = handler_req(count, &req_text);
+                        if !delay.is_zero() {
+                            std::thread::sleep(delay);
+                        }
+                        let reason = match status {
+                            200 => "OK",
+                            401 => "Unauthorized",
+                            403 => "Forbidden",
+                            429 => "Too Many Requests",
+                            500 => "Internal Server Error",
+                            _ => "Status",
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    });
+                }
+            });
+
+            Self {
+                base_url: format!("http://{addr}"),
+                hits,
+                stop,
+                addr,
+                handle: Some(handle),
+            }
+        }
+
+        fn hit_count(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for MockHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn sample_psynet_2v2_body() -> String {
+        json!({
+            "playlists": [
+                { "id": 11, "mmr": 1280, "tier": 17, "division": 1 }
+            ]
+        })
+        .to_string()
+    }
+
+    fn sample_rapidapi_2v2_body() -> String {
+        json!({
+            "ranks": [
+                {
+                    "playlist": "Competitive 2v2",
+                    "playlistId": 11,
+                    "mmr": 1280,
+                    "rank": "Champion II",
+                    "division": 2,
+                    "peak_mmr": 1445,
+                    "matches_played": 64,
+                    "streak": 4
+                }
+            ]
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn parallel_psynet_and_rapidapi_lookup_runs_concurrently() {
+        let _lock = MOCK_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_cache();
+
+        let psynet = MockHttpServer::start(|_, _| {
+            (200, sample_psynet_2v2_body(), Duration::from_millis(250))
+        });
+        let rapid = MockHttpServer::start(|_, _| {
+            (200, sample_rapidapi_2v2_body(), Duration::from_millis(250))
+        });
+        let _override = RapidApiOverrideGuard::set(rapid.base_url.clone());
+
+        let opts = LookupOptions {
+            mmr_api_base: Some(psynet.base_url.clone()),
+            rapidapi_key: Some("test-parallel-key".into()),
+        };
+
+        let start = std::time::Instant::now();
+        let rec = lookup_player_mmr_with_id(
+            "ParallelPlayer",
+            Some("Steam|76561198000000101|0"),
+            Some("steam"),
+            &opts,
+            true,
+        );
+        let elapsed = start.elapsed();
+
+        assert_eq!(rec.status, "ok");
+        assert_eq!(rec.provider.as_deref(), Some("psynet_live"));
+        assert_eq!(psynet.hit_count(), 1);
+        assert_eq!(rapid.hit_count(), 1);
+
+        let r2 = rec
+            .playlists
+            .iter()
+            .find(|p| p.key == PlaylistKey::Ranked2v2)
+            .expect("expected 2v2 playlist");
+        assert_eq!(r2.rating, 1280);
+        assert_eq!(r2.peak_rating, Some(1445));
+        assert_eq!(r2.peak_source.as_deref(), Some("tracker"));
+        assert_eq!(r2.matches_played, Some(64));
+        assert_eq!(r2.win_streak, Some(4));
+
+        // Two 250ms endpoints running in parallel should finish well under 400ms (sequential >= 500ms)
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "Expected parallel lookup < 400ms, got {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn rapidapi_timeout_still_returns_valid_psynet_record_and_caches_failure() {
+        let _lock = MOCK_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_cache();
+
+        let psynet = MockHttpServer::start(|_, _| {
+            (200, sample_psynet_2v2_body(), Duration::from_millis(15))
+        });
+        let rapid = MockHttpServer::start(|_, _| {
+            // Exceeds SECONDARY_HTTP_TIMEOUT_SECS (3s), well below primary 8s timeout
+            (200, sample_rapidapi_2v2_body(), Duration::from_secs(5))
+        });
+        let _override = RapidApiOverrideGuard::set(rapid.base_url.clone());
+
+        let opts = LookupOptions {
+            mmr_api_base: Some(psynet.base_url.clone()),
+            rapidapi_key: Some("test-timeout-key".into()),
+        };
+
+        let start = std::time::Instant::now();
+        let rec = lookup_player_mmr_with_id(
+            "TimeoutPlayer",
+            Some("Steam|76561198000000102|0"),
+            Some("steam"),
+            &opts,
+            true,
+        );
+        let elapsed = start.elapsed();
+
+        assert_eq!(rec.status, "ok");
+        assert_eq!(rec.provider.as_deref(), Some("psynet_live"));
+        assert_eq!(rec.playlists.len(), 1);
+        assert_eq!(rec.playlists[0].rating, 1280);
+        assert_eq!(rec.playlists[0].peak_source.as_deref(), Some("observed"));
+        assert_eq!(rapid.hit_count(), 1);
+        assert!(
+            elapsed < Duration::from_millis(4500),
+            "Expected 3s enrichment timeout cap (< 4.5s), got {:?}",
+            elapsed
+        );
+
+        // Second forced lookup should skip RapidAPI via per-target negative cache and return immediately
+        let second_start = std::time::Instant::now();
+        let rec2 = lookup_player_mmr_with_id(
+            "TimeoutPlayer",
+            Some("Steam|76561198000000102|0"),
+            Some("steam"),
+            &opts,
+            true,
+        );
+        let second_elapsed = second_start.elapsed();
+        assert_eq!(rec2.status, "ok");
+        assert_eq!(rapid.hit_count(), 1, "Expected RapidAPI target cooldown to skip second request");
+        assert!(
+            second_elapsed < Duration::from_millis(500),
+            "Expected cached RapidAPI failure to avoid waiting, got {:?}",
+            second_elapsed
+        );
+    }
+
+    #[test]
+    fn psynet_failure_reuses_parallel_rapidapi_result_without_second_call() {
+        let _lock = MOCK_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_cache();
+
+        let psynet = MockHttpServer::start(|_, _| {
+            (500, r#"{"error":"upstream failed"}"#.into(), Duration::from_millis(20))
+        });
+        let rapid = MockHttpServer::start(|_, _| {
+            (200, sample_rapidapi_2v2_body(), Duration::from_millis(30))
+        });
+        let _override = RapidApiOverrideGuard::set(rapid.base_url.clone());
+
+        let opts = LookupOptions {
+            mmr_api_base: Some(psynet.base_url.clone()),
+            rapidapi_key: Some("test-fallback-key".into()),
+        };
+
+        let rec = lookup_player_mmr_with_id(
+            "FallbackPlayer",
+            Some("Steam|76561198000000103|0"),
+            Some("steam"),
+            &opts,
+            true,
+        );
+
+        assert_eq!(rec.status, "ok");
+        assert_eq!(rec.provider.as_deref(), Some("rapidapi"));
+        assert_eq!(psynet.hit_count(), 1);
+        assert_eq!(
+            rapid.hit_count(),
+            1,
+            "Expected RapidAPI fallback to reuse the parallel response without a second HTTP call"
+        );
+        assert_eq!(rec.playlists[0].rating, 1280);
+        assert_eq!(rec.playlists[0].peak_rating, Some(1445));
+    }
+
+    #[test]
+    fn rapidapi_cooldowns_skip_repeated_calls_and_clear_on_key_change_or_reset() {
+        let _lock = MOCK_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_cache();
+
+        // 1. Key-level cooldown on 401/403/429
+        let rapid = MockHttpServer::start(|_, req| {
+            if req.contains("X-RapidAPI-Key: bad-key-401") {
+                (401, r#"{"message":"unauthorized"}"#.into(), Duration::ZERO)
+            } else if req.contains("X-RapidAPI-Key: rate-limited-key") {
+                (429, r#"{"message":"too many requests"}"#.into(), Duration::ZERO)
+            } else if req.contains("/ranks/GhostPlayer") {
+                (200, r#"{"ranks":[]}"#.into(), Duration::ZERO)
+            } else {
+                (200, sample_rapidapi_2v2_body(), Duration::ZERO)
+            }
+        });
+        let _override = RapidApiOverrideGuard::set(rapid.base_url.clone());
+
+        let err1 = query_rapidapi_ranks("PlayerOne", "bad-key-401").unwrap_err();
+        assert_eq!(err1.0, "needs_id_or_key");
+        assert_eq!(rapid.hit_count(), 1);
+
+        // Different target with the same rejected key must hit cooldown without network call
+        let err2 = query_rapidapi_ranks("PlayerTwo", "bad-key-401").unwrap_err();
+        assert_eq!(err2.0, "needs_id_or_key");
+        assert_eq!(rapid.hit_count(), 1);
+
+        // 429 key cooldown
+        let rl1 = query_rapidapi_ranks("PlayerOne", "rate-limited-key").unwrap_err();
+        assert_eq!(rl1.0, "rate_limited");
+        assert_eq!(rapid.hit_count(), 2);
+        let rl2 = query_rapidapi_ranks("PlayerThree", "rate-limited-key").unwrap_err();
+        assert_eq!(rl2.0, "rate_limited");
+        assert_eq!(rapid.hit_count(), 2);
+
+        // Replacing the API key bypasses the old key cooldown immediately
+        let ok = query_rapidapi_ranks("PlayerOne", "good-key").expect("new key should succeed");
+        assert_eq!(ok.len(), 1);
+        assert_eq!(rapid.hit_count(), 3);
+
+        // 2. Per-target cooldown on not_found
+        let nf1 = query_rapidapi_ranks("GhostPlayer", "good-key").unwrap_err();
+        assert_eq!(nf1.0, "not_found");
+        assert_eq!(rapid.hit_count(), 4);
+
+        let nf2 = query_rapidapi_ranks("ghostplayer", "good-key").unwrap_err();
+        assert_eq!(nf2.0, "not_found");
+        assert_eq!(rapid.hit_count(), 4, "Expected case-insensitive target cooldown hit");
+
+        // 3. clear_cache() clears both key and target cooldowns immediately
+        clear_cache();
+        let _ = query_rapidapi_ranks("GhostPlayer", "good-key");
+        assert_eq!(rapid.hit_count(), 5, "Expected clear_cache to clear target cooldown");
+        let _ = query_rapidapi_ranks("PlayerOne", "bad-key-401");
+        assert_eq!(rapid.hit_count(), 6, "Expected clear_cache to clear key cooldown");
     }
 }
