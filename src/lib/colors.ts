@@ -78,23 +78,50 @@ export function buildWingSurfaceStyle(
   };
 }
 
-export function platformBadge(platform?: string | null): { code: string; label: string; cls: string } | null {
+export function platformBadge(
+  platform?: string | null,
+): { code: string; label: string; shortLabel: string; cls: string } | null {
   if (!platform) return null;
   const p = platform.toLowerCase();
   if (p === 'steam') {
-    return { code: 'STM', label: 'Steam', cls: 'bg-sky-500/20 text-sky-200 border-sky-400/35' };
+    return {
+      code: 'STM',
+      label: 'Steam',
+      shortLabel: 'Steam',
+      cls: 'bg-sky-500/20 text-sky-200 border-sky-400/35',
+    };
   }
   if (p === 'epic') {
-    return { code: 'EPC', label: 'Epic Games', cls: 'bg-slate-200/15 text-slate-100 border-slate-300/35' };
+    return {
+      code: 'EPC',
+      label: 'Epic Games',
+      shortLabel: 'Epic',
+      cls: 'bg-slate-200/15 text-slate-100 border-slate-300/35',
+    };
   }
   if (p === 'xbl' || p === 'xbox' || p === 'xboxone') {
-    return { code: 'XBL', label: 'Xbox', cls: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/35' };
+    return {
+      code: 'XBL',
+      label: 'Xbox',
+      shortLabel: 'Xbox',
+      cls: 'bg-emerald-500/20 text-emerald-200 border-emerald-400/35',
+    };
   }
   if (p === 'psn' || p === 'ps4' || p === 'ps5') {
-    return { code: 'PSN', label: 'PlayStation', cls: 'bg-blue-500/20 text-blue-200 border-blue-400/35' };
+    return {
+      code: 'PSN',
+      label: 'PlayStation',
+      shortLabel: 'PlayStation',
+      cls: 'bg-blue-500/20 text-blue-200 border-blue-400/35',
+    };
   }
   if (p === 'switch' || p === 'nintendo') {
-    return { code: 'NSW', label: 'Nintendo Switch', cls: 'bg-rose-500/20 text-rose-200 border-rose-400/35' };
+    return {
+      code: 'NSW',
+      label: 'Nintendo Switch',
+      shortLabel: 'Switch',
+      cls: 'bg-rose-500/20 text-rose-200 border-rose-400/35',
+    };
   }
   return null;
 }

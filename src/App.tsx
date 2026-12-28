@@ -3,6 +3,7 @@ import { BreakdownDeck, type DeckTab } from './components/BreakdownDeck';
 import { ChangelogModal } from './components/ChangelogModal';
 import { DashboardView } from './components/DashboardView';
 import { HudWings } from './components/HudWings';
+import { DEFAULT_HOTKEYS, findLocalPlayer } from './lib/hudViewModel';
 import { DEMO_BOOST, DEMO_SESSION, DEMO_SNAPSHOT } from './lib/playlists';
 import { bridge, isTauri, listenSafe } from './lib/tauriBridge';
 import type {
@@ -36,7 +37,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   showBoost: true,
   extraModeCompDisplay: 'alongside',
   extraModeCompPlaylists: ['ranked_2v2'],
-  hotkeys: { toggleDeck: 'F10', toggleLock: 'F8', realign: 'F9' },
+  hotkeys: { ...DEFAULT_HOTKEYS },
   playlistOverride: 'auto',
 };
 
@@ -200,12 +201,7 @@ export default function App() {
 
   useEffect(() => {
     const localPid = telemetry?.localPrimaryId;
-    const localName = telemetry?.localPlayerName?.toLowerCase();
-    const inLobby = snapshot.players.find(
-      (p) =>
-        (localPid && p.primaryId && p.primaryId.toLowerCase() === localPid.toLowerCase()) ||
-        (localName && p.lookupName.toLowerCase() === localName),
-    );
+    const inLobby = findLocalPlayer(snapshot.players, localPid, telemetry?.localPlayerName);
     if (inLobby?.mmr && inLobby.mmr.playlists.length > 0) {
       setLocalPlayerMmr(inLobby.mmr);
       if (localPid) fetchedLocalPidRef.current = localPid;
@@ -238,7 +234,7 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    const deckKey = (settings.hotkeys?.toggleDeck ?? 'F10').toUpperCase();
+    const deckKey = (settings.hotkeys?.toggleDeck ?? DEFAULT_HOTKEYS.toggleDeck).toUpperCase();
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       const pressed = (e.code === 'Backquote' ? '`' : e.code).toUpperCase();

@@ -10,8 +10,6 @@ import {
   KeyRound,
   Lock,
   Minimize2,
-  Minus,
-  Radio,
   RefreshCw,
   RotateCcw,
   Search,
@@ -20,11 +18,13 @@ import {
   Trash2,
   Trophy,
   Unlock,
-  UserCheck,
   Users,
-  X,
 } from 'lucide-react';
-import { buildClubPalette, platformBadge } from '../lib/colors';
+import { buildClubPalette } from '../lib/colors';
+import { DEFAULT_HOTKEYS, findLocalPlayer } from '../lib/hudViewModel';
+import { AppHeader } from './AppHeader';
+import { CompPlaylistToggles } from './CompPlaylistToggles';
+import { PlatformBadge } from './PlatformBadge';
 import { RankEmblem } from './RankEmblem';
 import {
   ALL_PLAYLISTS,
@@ -46,6 +46,7 @@ import type {
   PlayerLiveEntry,
   PlayerMmrRecord,
   PlaylistKey,
+  PlaylistRating,
   ScoreboardSnapshot,
   SessionState,
   SystemTelemetryStatus,
@@ -147,7 +148,7 @@ export function BreakdownDeck({
   const [recordingHotkey, setRecordingHotkey] = useState<'toggleDeck' | 'toggleLock' | 'realign' | null>(null);
   const [hotkeyError, setHotkeyError] = useState<string | null>(null);
 
-  const hotkeys = settings.hotkeys ?? { toggleDeck: 'F10', toggleLock: 'F8', realign: 'F9' };
+  const hotkeys = settings.hotkeys ?? DEFAULT_HOTKEYS;
 
   const normalizeHotkeyEvent = (e: KeyboardEvent): string | null => {
     const code = e.code;
@@ -235,11 +236,7 @@ export function BreakdownDeck({
           ? String(Math.round(total / games))
           : (total / games).toFixed(decimals)
         : '0';
-  const localLobbyEntry = snapshot.players.find(
-    (p) =>
-      (localPid && p.primaryId && p.primaryId.toLowerCase() === localPid.toLowerCase()) ||
-      (localName && p.lookupName.toLowerCase() === localName.toLowerCase()),
-  );
+  const localLobbyEntry = findLocalPlayer(snapshot.players, localPid, localName);
   const localPlaylists =
     localLobbyEntry?.mmr?.playlists ??
     localPlayerMmr?.playlists ??
@@ -263,7 +260,6 @@ export function BreakdownDeck({
       <div className="flex flex-col gap-1">
         {players.map((p) => {
           const r = getRatingForPlaylist(p.mmr?.playlists, activePlaylist);
-          const plat = platformBadge(p.platform ?? p.mmr?.platform);
           const selected = focusedPlayer?.lookupName === p.lookupName;
           return (
             <button
@@ -276,13 +272,7 @@ export function BreakdownDeck({
               }`}
             >
               <div className="flex items-center gap-1.5 min-w-0">
-                {plat && (
-                  <span
-                    className={`px-1.5 py-px rounded text-[8.5px] font-bold border leading-none shrink-0 ${plat.cls}`}
-                  >
-                    {plat.label === 'Epic Games' ? 'Epic' : plat.label === 'Nintendo Switch' ? 'Switch' : plat.label}
-                  </span>
-                )}
+                <PlatformBadge platform={p.platform ?? p.mmr?.platform} />
                 {p.clanTag && (
                   <span className="text-[10px] font-mono-num text-slate-400 shrink-0">
                     [{p.clanTag}]
@@ -321,93 +311,207 @@ export function BreakdownDeck({
     </div>
   );
 
+  const renderPlaylistRatingGrid = (
+    playlists: PlaylistRating[],
+    variant: 'lobby' | 'lookup',
+  ) => (
+    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+      {playlists.map((pl) => {
+        const isCurrent = variant === 'lobby' && pl.key === activePlaylist;
+        const cleanName = pl.name.replace(/^Ranked\s+/i, '').replace(/\s+Matches$/i, '');
+        return (
+          <div
+            key={`${pl.key}-${pl.name}`}
+            className={`px-2.5 py-2 rounded-lg border flex items-center justify-between ${
+              variant === 'lobby'
+                ? `gap-2 ${
+                    isCurrent
+                      ? 'border-sky-400/50 bg-sky-500/15'
+                      : 'border-white/10 bg-black/30'
+                  }`
+                : 'bg-black/35 border-white/10'
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <RankEmblem tierName={pl.tierName} size={variant === 'lobby' ? 30 : 28} />
+              <div className="min-w-0">
+                {variant === 'lobby' ? (
+                  <>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11.5px] font-semibold text-white truncate">
+                        {cleanName}
+                      </span>
+                      {isCurrent && (
+                        <span className="text-[8.5px] font-bold uppercase px-1 py-px rounded bg-sky-400/25 text-sky-200 shrink-0">
+                          Live
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 mt-1 flex-wrap">
+                      <span
+                        className={`text-[9.5px] font-semibold px-1.5 py-px rounded border ${tierColorClass(
+                          pl.tierName,
+                        )}`}
+                      >
+                        {pl.tierName}
+                        {pl.divisionName ? ` · ${pl.divisionName}` : ''}
+                      </span>
+                      {pl.matchesPlayed != null && (
+                        <span className="text-[9.5px] text-slate-400 font-mono-num">
+                          {pl.matchesPlayed} {pl.matchesPlayed === 1 ? 'Game' : 'Games'}
+                        </span>
+                      )}
+                      {pl.winStreak != null && pl.winStreak !== 0 && (
+                        <span
+                          className={`text-[9.5px] font-mono-num font-semibold ${
+                            pl.winStreak > 0 ? 'text-emerald-300' : 'text-rose-300'
+                          }`}
+                        >
+                          {pl.winStreak > 0
+                            ? `${pl.winStreak} Win Streak`
+                            : `${Math.abs(pl.winStreak)} Loss Streak`}
+                        </span>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="text-[11.5px] font-semibold text-white truncate">
+                      {cleanName}
+                    </div>
+                    <div className="text-[10px] text-slate-400 mt-0.5">
+                      {pl.tierName}
+                      {pl.divisionName ? ` · ${pl.divisionName}` : ''}
+                      {pl.matchesPlayed != null
+                        ? ` · ${pl.matchesPlayed} ${pl.matchesPlayed === 1 ? 'Game' : 'Games'}`
+                        : ''}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+            <div className="text-right shrink-0">
+              <div
+                className={`font-mono-num font-bold ${
+                  variant === 'lobby' ? 'text-[15px] text-white' : 'text-[14px] text-sky-300'
+                }`}
+              >
+                {pl.rating}
+              </div>
+              {pl.peakSource === 'tracker' && pl.peakRating != null && (
+                <div
+                  className={`font-mono-num text-[9.5px] ${
+                    variant === 'lobby' ? 'text-slate-300' : 'text-slate-400'
+                  }`}
+                >
+                  Peak {pl.peakRating}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+
+  const renderRecordStepper = (
+    playlistKey: PlaylistKey,
+    kind: 'win' | 'loss',
+    count: number,
+  ) => {
+    const isWin = kind === 'win';
+    return (
+      <div
+        className={`flex-1 inline-flex items-center justify-between rounded border ${
+          isWin ? 'border-emerald-400/25' : 'border-rose-400/25'
+        } bg-black/35 overflow-hidden`}
+      >
+        <span
+          className={`px-1.5 text-[9px] font-bold ${
+            isWin ? 'text-emerald-300/80' : 'text-rose-300/80'
+          } border-r border-white/10`}
+        >
+          {isWin ? 'Win' : 'Loss'}
+        </span>
+        <div className="flex items-center">
+          <button
+            onClick={() => onAdjustRecord(playlistKey, isWin ? -1 : 0, isWin ? 0 : -1)}
+            disabled={count === 0}
+            title={`Subtract 1 ${kind}`}
+            className="w-[20px] h-[20px] text-[11px] font-bold text-slate-300 hover:bg-white/10 disabled:opacity-25 transition leading-none"
+          >
+            -
+          </button>
+          <button
+            onClick={() => onAdjustRecord(playlistKey, isWin ? 1 : 0, isWin ? 0 : 1)}
+            title={`Add 1 ${kind}`}
+            className={`w-[20px] h-[20px] text-[11px] font-bold ${
+              isWin
+                ? 'text-emerald-200 bg-emerald-500/15 hover:bg-emerald-500/30'
+                : 'text-rose-200 bg-rose-500/15 hover:bg-rose-500/30'
+            } transition leading-none`}
+          >
+            +
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="pointer-events-auto w-full h-full max-w-[780px] max-h-[620px] flex flex-col bg-[#070b12]/96 text-slate-100 rounded-2xl border border-white/15 overflow-hidden shadow-2xl">
         {/* Header */}
-        <header className="hud-banner-bg drag-region shrink-0 px-4 py-3 border-b border-white/10 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <img
-              src="/art/rl-emblem.jpg"
-              alt="ScoreWings"
-              className="w-9 h-9 rounded-lg object-cover border border-sky-400/35 shadow-md shrink-0"
-            />
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-display text-[16px] font-bold tracking-wider text-white leading-none">
-                  SCOREWINGS
-                </span>
-                <span
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-semibold uppercase tracking-wider border ${
-                    statsConnected
-                      ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
-                      : 'border-sky-400/40 bg-sky-500/15 text-sky-200'
-                  }`}
+        <AppHeader
+          variant="deck"
+          statsConnected={statsConnected}
+          connectedLabel="STATS API LIVE"
+          standbyLabel="VISUAL STANDBY"
+          localName={localName}
+          activePlaylist={activePlaylist}
+          arena={snapshot.arena}
+          subtitleSuffix={telemetry?.rlMonitorLabel}
+          onMinimize={onMinimize}
+          onClose={onClose}
+          closeTitle="Close Overlay"
+          actions={
+            <>
+              {updaterStatus.state === 'downloaded' && (
+                <button
+                  onClick={onInstallUpdate}
+                  title={`Restart to install v${updaterStatus.version ?? 'latest'}`}
+                  className="px-2.5 py-1.5 rounded-md border border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 text-[10.5px] font-semibold inline-flex items-center gap-1 transition animate-pulse"
                 >
-                  <Radio className="w-2.5 h-2.5" />
-                  {statsConnected ? 'STATS API LIVE' : 'VISUAL STANDBY'}
-                </span>
-                {localName && (
-                  <span className="inline-flex items-center gap-1 text-[10.5px] text-slate-300">
-                    <UserCheck className="w-3 h-3 text-sky-300" />
-                    {localName}
-                  </span>
-                )}
-              </div>
-              <div className="text-[11.5px] text-slate-300 mt-0.5 truncate">
-                <span className="font-semibold text-sky-300">{playlistLabel(activePlaylist)}</span>
-                {snapshot.arena ? ` · ${formatArenaName(snapshot.arena)}` : ''}
-                {telemetry?.rlMonitorLabel ? ` · ${telemetry.rlMonitorLabel}` : ''}
-              </div>
-            </div>
-          </div>
-
-          <div className="no-drag flex items-center gap-1.5 shrink-0">
-            {updaterStatus.state === 'downloaded' && (
+                  <Download className="w-3.5 h-3.5" />
+                  Update v{updaterStatus.version}
+                </button>
+              )}
               <button
-                onClick={onInstallUpdate}
-                title={`Restart to install v${updaterStatus.version ?? 'latest'}`}
-                className="px-2.5 py-1.5 rounded-md border border-emerald-400/50 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 text-[10.5px] font-semibold inline-flex items-center gap-1 transition animate-pulse"
+                onClick={onToggleClickThrough}
+                title={`Toggle Click-Through Lock (${hotkeys.toggleLock})`}
+                className={`px-2 py-1.5 rounded-md border text-[10.5px] font-semibold inline-flex items-center gap-1 transition ${
+                  clickThrough
+                    ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
+                    : 'border-white/10 bg-black/45 text-slate-300 hover:bg-white/10'
+                }`}
               >
-                <Download className="w-3.5 h-3.5" />
-                Update v{updaterStatus.version}
+                {clickThrough ? (
+                  <Lock className="w-3.5 h-3.5" />
+                ) : (
+                  <Unlock className="w-3.5 h-3.5" />
+                )}
+                {hotkeys.toggleLock}
               </button>
-            )}
-            <button
-              onClick={onToggleClickThrough}
-              title={`Toggle Click-Through Lock (${hotkeys.toggleLock})`}
-              className={`px-2 py-1.5 rounded-md border text-[10.5px] font-semibold inline-flex items-center gap-1 transition ${
-                clickThrough
-                  ? 'border-amber-400/50 bg-amber-500/20 text-amber-200'
-                  : 'border-white/10 bg-black/45 text-slate-300 hover:bg-white/10'
-              }`}
-            >
-              {clickThrough ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
-              {hotkeys.toggleLock}
-            </button>
-            <button
-              onClick={onBackToHud}
-              title={`Return to In-Game Score Wings (${hotkeys.toggleDeck})`}
-              className="px-2.5 py-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 text-[10.5px] font-semibold inline-flex items-center gap-1 transition"
-            >
-              <Minimize2 className="w-3.5 h-3.5" />
-              HUD ({hotkeys.toggleDeck})
-            </button>
-            <button
-              onClick={onMinimize}
-              title="Minimize"
-              className="p-1.5 rounded-md border border-white/10 bg-black/45 text-slate-300 hover:bg-white/10 transition"
-            >
-              <Minus className="w-3.5 h-3.5" />
-            </button>
-            <button
-              onClick={onClose}
-              title="Close Overlay"
-              className="p-1.5 rounded-md border border-white/10 bg-black/45 text-slate-300 hover:bg-rose-500/30 hover:text-rose-200 transition"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </header>
+              <button
+                onClick={onBackToHud}
+                title={`Return to In-Game Score Wings (${hotkeys.toggleDeck})`}
+                className="px-2.5 py-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 text-[10.5px] font-semibold inline-flex items-center gap-1 transition"
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+                HUD ({hotkeys.toggleDeck})
+              </button>
+            </>
+          }
+        />
 
         {/* Navigation Tabs */}
         <nav className="shrink-0 flex items-center gap-1.5 px-4 pt-2.5 pb-2 border-b border-white/10 bg-[#0a0f1a]/80">
@@ -469,21 +573,10 @@ export function BreakdownDeck({
                             <span className="font-display text-[15px] font-bold text-white truncate">
                               {focusedPlayer.lookupName}
                             </span>
-                            {platformBadge(focusedPlayer.platform ?? focusedPlayer.mmr?.platform) && (
-                              <span
-                                className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
-                                  platformBadge(
-                                    focusedPlayer.platform ?? focusedPlayer.mmr?.platform,
-                                  )!.cls
-                                }`}
-                              >
-                                {
-                                  platformBadge(
-                                    focusedPlayer.platform ?? focusedPlayer.mmr?.platform,
-                                  )!.label
-                                }
-                              </span>
-                            )}
+                            <PlatformBadge
+                              platform={focusedPlayer.platform ?? focusedPlayer.mmr?.platform}
+                              variant="full"
+                            />
                             {focusedPlayer.mmr?.fromCache && (
                               <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">
                                 Cached
@@ -498,73 +591,7 @@ export function BreakdownDeck({
                         </div>
 
                         {focusedPlayer.mmr?.playlists?.length ? (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                            {focusedPlayer.mmr.playlists.map((pl) => {
-                              const isCurrent = pl.key === activePlaylist;
-                              return (
-                                <div
-                                  key={`${pl.key}-${pl.name}`}
-                                  className={`px-2.5 py-2 rounded-lg border flex items-center justify-between gap-2 ${
-                                    isCurrent
-                                      ? 'border-sky-400/50 bg-sky-500/15'
-                                      : 'border-white/10 bg-black/30'
-                                  }`}
-                                >
-                                  <div className="flex items-center gap-2 min-w-0">
-                                    <RankEmblem tierName={pl.tierName} size={30} />
-                                    <div className="min-w-0">
-                                      <div className="flex items-center gap-1.5">
-                                        <span className="text-[11.5px] font-semibold text-white truncate">
-                                          {pl.name.replace(/^Ranked\s+/i, '').replace(/\s+Matches$/i, '')}
-                                        </span>
-                                        {isCurrent && (
-                                          <span className="text-[8.5px] font-bold uppercase px-1 py-px rounded bg-sky-400/25 text-sky-200 shrink-0">
-                                            Live
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                                        <span
-                                          className={`text-[9.5px] font-semibold px-1.5 py-px rounded border ${tierColorClass(
-                                            pl.tierName,
-                                          )}`}
-                                        >
-                                          {pl.tierName}
-                                          {pl.divisionName ? ` · ${pl.divisionName}` : ''}
-                                        </span>
-                                        {pl.matchesPlayed != null && (
-                                          <span className="text-[9.5px] text-slate-400 font-mono-num">
-                                            {pl.matchesPlayed} {pl.matchesPlayed === 1 ? 'Game' : 'Games'}
-                                          </span>
-                                        )}
-                                        {pl.winStreak != null && pl.winStreak !== 0 && (
-                                          <span
-                                            className={`text-[9.5px] font-mono-num font-semibold ${
-                                              pl.winStreak > 0 ? 'text-emerald-300' : 'text-rose-300'
-                                            }`}
-                                          >
-                                            {pl.winStreak > 0
-                                              ? `${pl.winStreak} Win Streak`
-                                              : `${Math.abs(pl.winStreak)} Loss Streak`}
-                                          </span>
-                                        )}
-                                      </div>
-                                    </div>
-                                  </div>
-                                  <div className="text-right shrink-0">
-                                    <div className="font-mono-num text-[15px] font-bold text-white">
-                                      {pl.rating}
-                                    </div>
-                                    {pl.peakSource === 'tracker' && pl.peakRating != null && (
-                                      <div className="font-mono-num text-[9.5px] text-slate-300">
-                                        Peak {pl.peakRating}
-                                      </div>
-                                    )}
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
+                          renderPlaylistRatingGrid(focusedPlayer.mmr.playlists, 'lobby')
                         ) : (
                           <div className="py-5 text-center text-[12px] text-slate-300">
                             {focusedPlayer.mmr?.error ||
@@ -756,50 +783,8 @@ export function BreakdownDeck({
 
                         {editingRecords && (
                           <div className="flex items-center gap-1.5 pt-1 border-t border-white/10">
-                            <div className="flex-1 inline-flex items-center justify-between rounded border border-emerald-400/25 bg-black/35 overflow-hidden">
-                              <span className="px-1.5 text-[9px] font-bold text-emerald-300/80 border-r border-white/10">
-                                Win
-                              </span>
-                              <div className="flex items-center">
-                                <button
-                                  onClick={() => onAdjustRecord(pl.key, -1, 0)}
-                                  disabled={rec.wins === 0}
-                                  title="Subtract 1 win"
-                                  className="w-[20px] h-[20px] text-[11px] font-bold text-slate-300 hover:bg-white/10 disabled:opacity-25 transition leading-none"
-                                >
-                                  -
-                                </button>
-                                <button
-                                  onClick={() => onAdjustRecord(pl.key, 1, 0)}
-                                  title="Add 1 win"
-                                  className="w-[20px] h-[20px] text-[11px] font-bold text-emerald-200 bg-emerald-500/15 hover:bg-emerald-500/30 transition leading-none"
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
-                            <div className="flex-1 inline-flex items-center justify-between rounded border border-rose-400/25 bg-black/35 overflow-hidden">
-                              <span className="px-1.5 text-[9px] font-bold text-rose-300/80 border-r border-white/10">
-                                Loss
-                              </span>
-                              <div className="flex items-center">
-                                <button
-                                  onClick={() => onAdjustRecord(pl.key, 0, -1)}
-                                  disabled={rec.losses === 0}
-                                  title="Subtract 1 loss"
-                                  className="w-[20px] h-[20px] text-[11px] font-bold text-slate-300 hover:bg-white/10 disabled:opacity-25 transition leading-none"
-                                >
-                                  -
-                                </button>
-                                <button
-                                  onClick={() => onAdjustRecord(pl.key, 0, 1)}
-                                  title="Add 1 loss"
-                                  className="w-[20px] h-[20px] text-[11px] font-bold text-rose-200 bg-rose-500/15 hover:bg-rose-500/30 transition leading-none"
-                                >
-                                  +
-                                </button>
-                              </div>
-                            </div>
+                            {renderRecordStepper(pl.key, 'win', rec.wins)}
+                            {renderRecordStepper(pl.key, 'loss', rec.losses)}
                           </div>
                         )}
                       </div>
@@ -920,19 +905,11 @@ export function BreakdownDeck({
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-white/5 font-mono-num">
-                          {squadStats.map((row) => {
-                            const plat = platformBadge(row.platform);
-                            return (
+                          {squadStats.map((row) => (
                               <tr key={row.key} className="hover:bg-white/[0.03]">
                                 <td className="py-1.5 pr-2 font-sans">
                                   <div className="flex items-center gap-1.5 min-w-0">
-                                    {plat && (
-                                      <span
-                                        className={`px-1.5 py-px rounded text-[8.5px] font-bold border leading-none shrink-0 ${plat.cls}`}
-                                      >
-                                        {plat.label === 'Epic Games' ? 'Epic' : plat.label === 'Nintendo Switch' ? 'Switch' : plat.label}
-                                      </span>
-                                    )}
+                                    <PlatformBadge platform={row.platform} />
                                     <span className="font-semibold text-white truncate max-w-[140px]">
                                       {row.name}
                                     </span>
@@ -970,8 +947,7 @@ export function BreakdownDeck({
                                   {fmtStat(row.demos, row.games)}
                                 </td>
                               </tr>
-                            );
-                          })}
+                          ))}
                         </tbody>
                       </table>
                     </div>
@@ -1181,15 +1157,7 @@ export function BreakdownDeck({
                         <span className="font-display font-bold text-[15px] text-white">
                           {lookupResult.lookupName}
                         </span>
-                        {platformBadge(lookupResult.platform) && (
-                          <span
-                            className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
-                              platformBadge(lookupResult.platform)!.cls
-                            }`}
-                          >
-                            {platformBadge(lookupResult.platform)!.label}
-                          </span>
-                        )}
+                        <PlatformBadge platform={lookupResult.platform} variant="full" />
                       </div>
                       <span className="font-mono-num text-[10px] text-slate-400">
                         {lookupResult.primaryId ?? lookupResult.status}
@@ -1202,42 +1170,8 @@ export function BreakdownDeck({
                       </div>
                     )}
 
-                    {lookupResult.playlists.length > 0 && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                        {lookupResult.playlists.map((pl) => (
-                          <div
-                            key={`${pl.key}-${pl.name}`}
-                            className="flex items-center justify-between px-2.5 py-2 rounded-lg bg-black/35 border border-white/10"
-                          >
-                            <div className="flex items-center gap-2 min-w-0">
-                              <RankEmblem tierName={pl.tierName} size={28} />
-                              <div className="min-w-0">
-                                <div className="text-[11.5px] font-semibold text-white truncate">
-                                  {pl.name.replace(/^Ranked\s+/i, '').replace(/\s+Matches$/i, '')}
-                                </div>
-                                <div className="text-[10px] text-slate-400 mt-0.5">
-                                  {pl.tierName}
-                                  {pl.divisionName ? ` · ${pl.divisionName}` : ''}
-                                  {pl.matchesPlayed != null
-                                    ? ` · ${pl.matchesPlayed} ${pl.matchesPlayed === 1 ? 'Game' : 'Games'}`
-                                    : ''}
-                                </div>
-                              </div>
-                            </div>
-                            <div className="text-right shrink-0">
-                              <div className="font-mono-num text-[14px] font-bold text-sky-300">
-                                {pl.rating}
-                              </div>
-                              {pl.peakSource === 'tracker' && pl.peakRating != null && (
-                                <div className="font-mono-num text-[9.5px] text-slate-400">
-                                  Peak {pl.peakRating}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
+                    {lookupResult.playlists.length > 0 &&
+                      renderPlaylistRatingGrid(lookupResult.playlists, 'lookup')}
                   </div>
                 )}
               </div>
@@ -1573,35 +1507,11 @@ export function BreakdownDeck({
                     {(settings.extraModeCompDisplay ?? 'off') !== 'off' && (
                       <div className="flex items-center gap-1.5 pt-0.5">
                         <span className="text-[10px] text-slate-400 mr-0.5">Show:</span>
-                        {(
-                          [
-                            { key: 'ranked_1v1', label: '1v1' },
-                            { key: 'ranked_2v2', label: '2v2' },
-                            { key: 'ranked_3v3', label: '3v3' },
-                          ] as const
-                        ).map((opt) => {
-                          const current = settings.extraModeCompPlaylists ?? ['ranked_2v2'];
-                          const active = current.includes(opt.key);
-                          return (
-                            <button
-                              key={opt.key}
-                              type="button"
-                              onClick={() => {
-                                const next = active
-                                  ? current.filter((k) => k !== opt.key)
-                                  : [...current, opt.key];
-                                updateSettings({ extraModeCompPlaylists: next });
-                              }}
-                              className={`px-2 py-0.5 rounded border text-[10px] font-semibold transition ${
-                                active
-                                  ? 'border-sky-400/50 bg-sky-500/20 text-sky-100'
-                                  : 'border-white/10 bg-black/30 text-slate-400 hover:text-slate-200'
-                              }`}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
+                        <CompPlaylistToggles
+                          selected={settings.extraModeCompPlaylists ?? ['ranked_2v2']}
+                          onChange={(next) => updateSettings({ extraModeCompPlaylists: next })}
+                          size="sm"
+                        />
                         {(settings.extraModeCompPlaylists?.length ?? 0) === 0 && (
                           <span className="text-[9.5px] text-amber-300 ml-1">Pick at least one</span>
                         )}
@@ -1705,15 +1615,15 @@ export function BreakdownDeck({
                   <div className="p-2.5 rounded-xl bg-white/[0.03] border border-white/10 flex flex-col gap-1.5 text-[11px]">
                     <div className="flex items-center justify-between">
                       <span className="font-semibold text-slate-200">Hotkeys</span>
-                      {(hotkeys.toggleDeck !== 'F10' ||
-                        hotkeys.toggleLock !== 'F8' ||
-                        hotkeys.realign !== 'F9') && (
+                      {(hotkeys.toggleDeck !== DEFAULT_HOTKEYS.toggleDeck ||
+                        hotkeys.toggleLock !== DEFAULT_HOTKEYS.toggleLock ||
+                        hotkeys.realign !== DEFAULT_HOTKEYS.realign) && (
                         <button
                           type="button"
                           onClick={() => {
                             setHotkeyError(null);
                             updateSettings({
-                              hotkeys: { toggleDeck: 'F10', toggleLock: 'F8', realign: 'F9' },
+                              hotkeys: { ...DEFAULT_HOTKEYS },
                             });
                           }}
                           className="text-[9.5px] text-sky-400 hover:underline"
