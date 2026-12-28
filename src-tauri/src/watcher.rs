@@ -24,11 +24,75 @@ use crate::stats_api::{
 use crate::storage::append_diag_log;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+
+const MMR_WORKER_POOL_SIZE: usize = 6;
+const MMR_LOOKUP_QUEUE_CAPACITY: usize = 32;
+
+trait EventEmitter: Clone + Send + Sync + 'static {
+    fn emit_event<S: Serialize + Clone>(&self, event: &str, payload: S);
+}
+
+impl EventEmitter for AppHandle {
+    fn emit_event<S: Serialize + Clone>(&self, event: &str, payload: S) {
+        let _ = self.emit(event, payload);
+    }
+}
+
+struct MmrLookupJob {
+    lobby_generation: u64,
+    match_guid_key: String,
+    in_flight_key: String,
+    lookup_name: String,
+    primary_id: String,
+    platform: Option<String>,
+    resolved_playlist: PlaylistKey,
+    opts: LookupOptions,
+}
+
+#[derive(Clone)]
+struct MmrLookupDispatcher {
+    tx: mpsc::SyncSender<MmrLookupJob>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+}
+
+impl MmrLookupDispatcher {
+    fn enqueue(&self, job: MmrLookupJob) -> bool {
+        let key = job.in_flight_key.clone();
+        {
+            let mut inflight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if !inflight.insert(key.clone()) {
+                return false;
+            }
+        }
+        if self.tx.try_send(job).is_err() {
+            self.in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+            return false;
+        }
+        true
+    }
+}
+
+struct InFlightGuard {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,6 +173,7 @@ struct WatcherConfig {
     local_log: LocalLogInfo,
     stats_status: StatsApiStatus,
     active_match_guid: Option<String>,
+    lobby_generation: u64,
     active_my_team_num: u8,
     active_my_team_name: String,
     active_opp_team_name: String,
@@ -155,6 +220,7 @@ impl Default for WatcherConfig {
                 last_event: None,
             },
             active_match_guid: None,
+            lobby_generation: 0,
             active_my_team_num: 0,
             active_my_team_name: String::new(),
             active_opp_team_name: String::new(),
@@ -186,6 +252,9 @@ pub struct WatcherController {
     stats_in_match: Arc<AtomicBool>,
     config: Arc<Mutex<WatcherConfig>>,
     pub session: Arc<Mutex<SessionState>>,
+    mmr_tx: Arc<Mutex<Option<mpsc::SyncSender<MmrLookupJob>>>>,
+    mmr_in_flight: Arc<Mutex<HashSet<String>>>,
+    mmr_workers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
 
 impl Default for WatcherController {
@@ -198,6 +267,9 @@ impl Default for WatcherController {
             stats_in_match: Arc::new(AtomicBool::new(false)),
             config: Arc::new(Mutex::new(WatcherConfig::default())),
             session: Arc::new(Mutex::new(load_session())),
+            mmr_tx: Arc::new(Mutex::new(None)),
+            mmr_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            mmr_workers: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -311,6 +383,7 @@ impl WatcherController {
         cfg.last_lobby_sig.clear();
         cfg.current_players.clear();
         cfg.active_match_guid = None;
+        cfg.lobby_generation = cfg.lobby_generation.wrapping_add(1);
     }
 
     pub fn current_snapshot(&self) -> Option<ScoreboardSnapshot> {
@@ -368,6 +441,23 @@ impl WatcherController {
             return;
         }
 
+        // Bounded background worker pool for non-blocking live MMR lookups
+        let mmr_dispatcher = {
+            let (tx, workers) = spawn_mmr_worker_pool(
+                app.clone(),
+                self.running.clone(),
+                self.config.clone(),
+                self.session.clone(),
+                self.mmr_in_flight.clone(),
+            );
+            *self.mmr_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
+            *self.mmr_workers.lock().unwrap_or_else(|e| e.into_inner()) = workers;
+            MmrLookupDispatcher {
+                tx,
+                in_flight: self.mmr_in_flight.clone(),
+            }
+        };
+
         // Thread 1: Official Rocket League Stats API TCP stream (zero injection, zero memory reading)
         {
             let running = self.running.clone();
@@ -404,6 +494,7 @@ impl WatcherController {
                             &session,
                             &stats_in_match,
                             &monitor_index,
+                            &mmr_dispatcher,
                             event,
                         );
                     });
@@ -717,10 +808,211 @@ impl WatcherController {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
+        *self.mmr_tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.mmr_workers.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
-fn emit_system_status(app: &AppHandle, config: &Arc<Mutex<WatcherConfig>>) {
+fn spawn_mmr_worker_pool<E: EventEmitter>(
+    app: E,
+    running: Arc<AtomicBool>,
+    config: Arc<Mutex<WatcherConfig>>,
+    session: Arc<Mutex<SessionState>>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+) -> (
+    mpsc::SyncSender<MmrLookupJob>,
+    Vec<std::thread::JoinHandle<()>>,
+) {
+    let (tx, rx) = mpsc::sync_channel::<MmrLookupJob>(MMR_LOOKUP_QUEUE_CAPACITY);
+    let shared_rx = Arc::new(Mutex::new(rx));
+    let mut handles = Vec::with_capacity(MMR_WORKER_POOL_SIZE);
+
+    for idx in 0..MMR_WORKER_POOL_SIZE {
+        let rx_w = shared_rx.clone();
+        let running_w = running.clone();
+        let config_w = config.clone();
+        let session_w = session.clone();
+        let in_flight_w = in_flight.clone();
+        let app_w = app.clone();
+
+        if let Ok(handle) = std::thread::Builder::new()
+            .name(format!("rl-mmr-worker-{idx}"))
+            .spawn(move || {
+                loop {
+                    if !running_w.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let next_job = {
+                        let guard = rx_w.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(job) = next_job else {
+                        break;
+                    };
+                    let _guard = InFlightGuard {
+                        in_flight: in_flight_w.clone(),
+                        key: job.in_flight_key.clone(),
+                    };
+                    if !running_w.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    // Skip HTTP lookup if the match changed or ended while this job waited in queue
+                    let still_current = {
+                        let cfg = config_w.lock().unwrap_or_else(|e| e.into_inner());
+                        cfg.lobby_generation == job.lobby_generation
+                            && cfg.active_match_guid.as_deref()
+                                == Some(job.match_guid_key.as_str())
+                    };
+                    if !still_current {
+                        continue;
+                    }
+
+                    // Run blocking HTTP lookup without holding WatcherConfig or SessionState
+                    let rec = lookup_player_mmr_with_id(
+                        &job.lookup_name,
+                        Some(&job.primary_id),
+                        job.platform.as_deref(),
+                        &job.opts,
+                        false,
+                    );
+
+                    if !running_w.load(Ordering::Relaxed) {
+                        break;
+                    }
+
+                    apply_resolved_player_mmr(&app_w, &config_w, &session_w, &job, rec);
+                }
+            })
+        {
+            handles.push(handle);
+        }
+    }
+
+    (tx, handles)
+}
+
+fn apply_resolved_player_mmr<E: EventEmitter>(
+    app: &E,
+    config: &Arc<Mutex<WatcherConfig>>,
+    session: &Arc<Mutex<SessionState>>,
+    job: &MmrLookupJob,
+    rec: PlayerMmrRecord,
+) {
+    let (updated_snapshot, local_rating) = {
+        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        if cfg.lobby_generation != job.lobby_generation
+            || cfg.active_match_guid.as_deref() != Some(job.match_guid_key.as_str())
+        {
+            return;
+        }
+
+        let mut matched_any = false;
+        for slot in cfg.current_players.iter_mut() {
+            if slot
+                .primary_id
+                .as_deref()
+                .is_some_and(|pid| pid.eq_ignore_ascii_case(&job.primary_id))
+            {
+                if slot.platform.is_none() {
+                    slot.platform = rec.platform.clone();
+                }
+                slot.mmr = Some(rec.clone());
+                matched_any = true;
+            }
+        }
+
+        let snapshot_to_emit = if let Some(ref mut snap) = cfg.last_snapshot {
+            let mut snap_matched = false;
+            for slot in snap.players.iter_mut() {
+                if slot
+                    .primary_id
+                    .as_deref()
+                    .is_some_and(|pid| pid.eq_ignore_ascii_case(&job.primary_id))
+                {
+                    if slot.platform.is_none() {
+                        slot.platform = rec.platform.clone();
+                    }
+                    slot.mmr = Some(rec.clone());
+                    snap_matched = true;
+                }
+            }
+            if snap_matched {
+                matched_any = true;
+                let total = snap.players.len();
+                let resolved_count = snap.players.iter().filter(|p| p.mmr.is_some()).count();
+                let ok_count = snap
+                    .players
+                    .iter()
+                    .filter(|p| p.mmr.as_ref().is_some_and(|m| m.status == "ok"))
+                    .count();
+                snap.status_note = if resolved_count < total {
+                    format!(
+                        "Live MMR loaded for {}/{} players ({} pending)...",
+                        ok_count,
+                        total,
+                        total - resolved_count
+                    )
+                } else if ok_count == total {
+                    format!("Live MMR loaded for all {} players.", ok_count)
+                } else {
+                    format!("Live MMR loaded for {}/{} players.", ok_count, total)
+                };
+                snap.scanned_at_ms = now_ms();
+                Some(snap.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if !matched_any {
+            return;
+        }
+
+        let is_local = cfg
+            .local_log
+            .matches_local_player(&job.primary_id, &job.lookup_name);
+        let local_rating = if is_local {
+            let lr = rec
+                .playlists
+                .iter()
+                .find(|pl| pl.key == job.resolved_playlist)
+                .map(|pl| pl.rating);
+            if let Some(r) = lr {
+                if cfg.active_local_pre_match_mmr.is_none() {
+                    cfg.active_local_pre_match_mmr = Some(r);
+                }
+            }
+            lr
+        } else {
+            None
+        };
+
+        (snapshot_to_emit, local_rating)
+    };
+
+    if let Some(r) = local_rating {
+        let session_to_emit = {
+            let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
+            if update_session_playlist_mmr(&mut sess, job.resolved_playlist, r, None, None) {
+                Some(sess.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(sess_snap) = session_to_emit {
+            app.emit_event("rl:session-update", sess_snap);
+        }
+    }
+
+    if let Some(snap) = updated_snapshot {
+        app.emit_event("rl:scoreboard-update", snap);
+    }
+}
+
+fn emit_system_status<E: EventEmitter>(app: &E, config: &Arc<Mutex<WatcherConfig>>) {
     let cfg = config.lock().unwrap_or_else(|e| e.into_inner());
     let status = SystemTelemetryStatus {
         stats_api: cfg.stats_status.clone(),
@@ -732,15 +1024,16 @@ fn emit_system_status(app: &AppHandle, config: &Arc<Mutex<WatcherConfig>>) {
         detected_hud_scale: cfg.detected_hud_scale,
     };
     drop(cfg);
-    let _ = app.emit("rl:system-status", status);
+    app.emit_event("rl:system-status", status);
 }
 
-fn handle_stats_event(
-    app: &AppHandle,
+fn handle_stats_event<E: EventEmitter>(
+    app: &E,
     config: &Arc<Mutex<WatcherConfig>>,
     session: &Arc<Mutex<SessionState>>,
     stats_in_match: &Arc<AtomicBool>,
     monitor_index: &Arc<AtomicI32>,
+    mmr_dispatcher: &MmrLookupDispatcher,
     event: StatsEvent,
 ) {
     match event {
@@ -784,6 +1077,7 @@ fn handle_stats_event(
                 cfg.stats_status.in_match = false;
                 cfg.stats_status.last_event = Some("MatchDestroyed".into());
                 cfg.active_match_guid = None;
+                cfg.lobby_generation = cfg.lobby_generation.wrapping_add(1);
                 cfg.last_lobby_sig.clear();
                 cfg.current_players.clear();
                 cfg.active_local_pre_match_mmr = None;
@@ -792,8 +1086,8 @@ fn handle_stats_event(
                 cfg.last_snapshot = Some(idle.clone());
                 cfg.active_source = "idle".into();
             }
-            let _ = app.emit("rl:boost-update", json!({ "players": {} }));
-            let _ = app.emit("rl:scoreboard-update", &idle);
+            app.emit_event("rl:boost-update", json!({ "players": {} }));
+            app.emit_event("rl:scoreboard-update", idle);
             emit_system_status(app, config);
         }
         StatsEvent::MatchEnded {
@@ -808,7 +1102,15 @@ fn handle_stats_event(
             emit_system_status(app, config);
         }
         StatsEvent::UpdateState(state) => {
-            process_stats_update_state(app, config, session, stats_in_match, monitor_index, state);
+            process_stats_update_state(
+                app,
+                config,
+                session,
+                stats_in_match,
+                monitor_index,
+                mmr_dispatcher,
+                state,
+            );
         }
     }
 }
@@ -816,8 +1118,8 @@ fn handle_stats_event(
 /// Records a completed online match once (deduplicated strictly by MatchGuid) from either
 /// `UpdateState { bHasWinner: true, Winner }` or `MatchEnded`, capturing the full final
 /// scoreboard and scheduling a post-match PsyNet MMR refresh for exact +/- MMR delta.
-fn try_record_stats_match_outcome(
-    app: &AppHandle,
+fn try_record_stats_match_outcome<E: EventEmitter>(
+    app: &E,
     config: &Arc<Mutex<WatcherConfig>>,
     session: &Arc<Mutex<SessionState>>,
     winner_team_num: Option<u8>,
@@ -891,7 +1193,7 @@ fn try_record_stats_match_outcome(
         return;
     };
 
-    let recorded = {
+    let (recorded, session_to_emit) = {
         let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
         let ok = record_match_result_detailed(
             &mut sess,
@@ -905,7 +1207,7 @@ fn try_record_stats_match_outcome(
             match_players,
             true,
         );
-        if ok {
+        let snap = if ok {
             append_diag_log(
                 "info",
                 "session",
@@ -918,10 +1220,15 @@ fn try_record_stats_match_outcome(
                 ),
                 Some(&json!({ "matchGuid": guid, "winner": winner_name })),
             );
-            let _ = app.emit("rl:session-update", sess.clone());
-        }
-        ok
+            Some(sess.clone())
+        } else {
+            None
+        };
+        (ok, snap)
     };
+    if let Some(sess_snap) = session_to_emit {
+        app.emit_event("rl:session-update", sess_snap);
+    }
 
     // Fetch updated live PsyNet MMR ~3.5s after match end to capture exact +/- MMR delta
     if recorded {
@@ -951,15 +1258,22 @@ fn try_record_stats_match_outcome(
                             if attempt == 0 && pre_mmr == Some(new_mmr) {
                                 continue;
                             }
-                            let mut s = sess_m.lock().unwrap_or_else(|e| e.into_inner());
-                            if update_session_playlist_mmr(
-                                &mut s,
-                                pl_key,
-                                new_mmr,
-                                guid_m.as_deref(),
-                                pre_mmr,
-                            ) {
-                                let _ = app_m.emit("rl:session-update", s.clone());
+                            let sess_snap = {
+                                let mut s = sess_m.lock().unwrap_or_else(|e| e.into_inner());
+                                if update_session_playlist_mmr(
+                                    &mut s,
+                                    pl_key,
+                                    new_mmr,
+                                    guid_m.as_deref(),
+                                    pre_mmr,
+                                ) {
+                                    Some(s.clone())
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(snap) = sess_snap {
+                                app_m.emit_event("rl:session-update", snap);
                             }
                             break;
                         }
@@ -989,30 +1303,13 @@ fn remember_local_identity_if_changed(
     false
 }
 
-fn process_stats_update_state(
-    app: &AppHandle,
+fn process_stats_update_state<E: EventEmitter>(
+    app: &E,
     config: &Arc<Mutex<WatcherConfig>>,
     session: &Arc<Mutex<SessionState>>,
     stats_in_match: &Arc<AtomicBool>,
     monitor_index: &Arc<AtomicI32>,
-    state: LiveMatchState,
-) {
-    process_stats_update_state_inner(
-        Some(app),
-        config,
-        session,
-        stats_in_match,
-        monitor_index,
-        state,
-    );
-}
-
-fn process_stats_update_state_inner(
-    app: Option<&AppHandle>,
-    config: &Arc<Mutex<WatcherConfig>>,
-    session: &Arc<Mutex<SessionState>>,
-    stats_in_match: &Arc<AtomicBool>,
-    monitor_index: &Arc<AtomicI32>,
+    mmr_dispatcher: &MmrLookupDispatcher,
     state: LiveMatchState,
 ) {
     // Ignore practice/training/offline/workshop completely
@@ -1088,7 +1385,7 @@ fn process_stats_update_state_inner(
     };
     let lobby_sig = format!("stats|{}|{}|{}", guid_key, state.playlist_id, sig_parts.join(","));
 
-    let (need_lookup, opts, existing_by_pid, prev_match_changed, boost_emit_later) = {
+    let (need_lookup, opts, existing_by_pid, prev_match_changed, lobby_generation, boost_emit_later) = {
         let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
         let match_changed = cfg.active_match_guid.as_deref() != Some(guid_key.as_str());
         if match_changed {
@@ -1097,19 +1394,19 @@ fn process_stats_update_state_inner(
             cfg.active_player_stats.clear();
             cfg.last_boost_payload.clear();
             cfg.active_match_guid = Some(guid_key.clone());
+            cfg.lobby_generation = cfg.lobby_generation.wrapping_add(1);
         }
 
         // Auto-calibrate HUD scale ONCE when first installed/uncalibrated so a weird arena or
         // loading screen can NEVER overwrite a good calibration on game #5. Users can press F9
         // anytime (or click Auto-Detect in Settings) to realign on demand.
-        let should_calibrate_hud = app.is_some()
-            && !cfg.hud_scale_auto_done
+        let should_calibrate_hud = !cfg.hud_scale_auto_done
             && state.time_seconds > 0
             && !state.is_replay
             && cfg.hud_scale_calibrated_guid.as_deref() != Some(guid_key.as_str());
         if should_calibrate_hud {
             cfg.hud_scale_calibrated_guid = Some(guid_key.clone());
-            let app_c = app.expect("checked app.is_some()").clone();
+            let app_c = app.clone();
             let cfg_c = config.clone();
             let mon_idx = monitor_index.load(Ordering::Relaxed);
             std::thread::Builder::new()
@@ -1143,7 +1440,7 @@ fn process_stats_update_state_inner(
                                             &format!("Auto-calibrated RL HUD scale to {}%", (locked * 100.0).round() as i32),
                                             None,
                                         );
-                                        let _ = app_c.emit("rl:hud-scale-detected", json!({ "scale": locked }));
+                                        app_c.emit_event("rl:hud-scale-detected", json!({ "scale": locked }));
                                         emit_system_status(&app_c, &cfg_c);
                                         break;
                                     }
@@ -1262,11 +1559,33 @@ fn process_stats_update_state_inner(
 
         if !sig_changed && !colors_changed {
             drop(cfg);
-            if let (Some(app), Some(bm)) = (app, boost_to_emit) {
-                let _ = app.emit("rl:boost-update", json!({ "players": bm }));
+            if let Some(bm) = boost_to_emit {
+                app.emit_event("rl:boost-update", json!({ "players": bm }));
             }
             if state.has_winner {
-                if let Some(app) = app {
+                try_record_stats_match_outcome(
+                    app,
+                    config,
+                    session,
+                    None,
+                    state.winner_name.as_deref(),
+                );
+            }
+            return;
+        }
+
+        if !sig_changed && colors_changed {
+            if let Some(ref mut snap) = cfg.last_snapshot {
+                snap.left_team = left_theme;
+                snap.right_team = right_theme;
+                snap.scanned_at_ms = now;
+                let updated = snap.clone();
+                drop(cfg);
+                if let Some(bm) = boost_to_emit {
+                    app.emit_event("rl:boost-update", json!({ "players": bm }));
+                }
+                app.emit_event("rl:scoreboard-update", updated);
+                if state.has_winner {
                     try_record_stats_match_outcome(
                         app,
                         config,
@@ -1279,33 +1598,8 @@ fn process_stats_update_state_inner(
             return;
         }
 
-        if !sig_changed && colors_changed {
-            if let Some(ref mut snap) = cfg.last_snapshot {
-                snap.left_team = left_theme;
-                snap.right_team = right_theme;
-                snap.scanned_at_ms = now;
-                let updated = snap.clone();
-                drop(cfg);
-                if let Some(app) = app {
-                    if let Some(bm) = boost_to_emit {
-                        let _ = app.emit("rl:boost-update", json!({ "players": bm }));
-                    }
-                    let _ = app.emit("rl:scoreboard-update", &updated);
-                    if state.has_winner {
-                        try_record_stats_match_outcome(
-                            app,
-                            config,
-                            session,
-                            None,
-                            state.winner_name.as_deref(),
-                        );
-                    }
-                }
-            }
-            return;
-        }
-
         let boost_emit_later = boost_to_emit;
+        let gen = cfg.lobby_generation;
 
         cfg.last_lobby_sig = lobby_sig.clone();
         let existing: HashMap<String, Option<PlayerMmrRecord>> = cfg
@@ -1321,7 +1615,7 @@ fn process_stats_update_state_inner(
             mmr_api_base: cfg.mmr_api_base.clone(),
             rapidapi_key: cfg.rapidapi_key.clone(),
         };
-        (true, opts, existing, match_changed, boost_emit_later)
+        (true, opts, existing, match_changed, gen, boost_emit_later)
     };
 
     // Lobby signature or match GUID changed: record verified human identities once per lobby change
@@ -1333,13 +1627,11 @@ fn process_stats_update_state_inner(
         }
     }
 
-    if let (Some(app), Some(bm)) = (app, boost_emit_later) {
-        let _ = app.emit("rl:boost-update", json!({ "players": bm }));
+    if let Some(bm) = boost_emit_later {
+        app.emit_event("rl:boost-update", json!({ "players": bm }));
     }
     if state.has_winner {
-        if let Some(app) = app {
-            try_record_stats_match_outcome(app, config, session, None, state.winner_name.as_deref());
-        }
+        try_record_stats_match_outcome(app, config, session, None, state.winner_name.as_deref());
     }
 
     if !need_lookup || humans.is_empty() {
@@ -1435,114 +1727,66 @@ fn process_stats_update_state_inner(
         );
     }
 
-    // Emit instant roster + custom club colors right away
+    // Emit instant roster + custom club colors right away and merge any MMR that
+    // finished resolving while this snapshot was being constructed.
     {
         let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-        cfg.last_snapshot = Some(snapshot.clone());
-    }
-    if let Some(app) = app {
-        let _ = app.emit("rl:scoreboard-update", &snapshot);
-    }
-
-    if missing_count == 0 {
-        return;
-    }
-
-    // Fetch ONLY missing players in parallel (typically resolves entire lobby in ~0.3s!)
-    let to_fetch: Vec<(usize, String, Option<String>, Option<String>)> = snapshot
-        .players
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.mmr.is_none())
-        .map(|(i, p)| {
-            (
-                i,
-                p.lookup_name.clone(),
-                p.primary_id.clone(),
-                p.platform.clone(),
+        if cfg.lobby_generation != lobby_generation
+            || cfg.active_match_guid.as_deref() != Some(guid_key.as_str())
+        {
+            return;
+        }
+        for slot in snapshot.players.iter_mut() {
+            if slot.mmr.is_none() {
+                if let Some(ref pid) = slot.primary_id {
+                    if let Some(prev) = cfg.current_players.iter().find(|p| {
+                        p.primary_id
+                            .as_deref()
+                            .is_some_and(|existing_pid| existing_pid.eq_ignore_ascii_case(pid))
+                    }) {
+                        if let Some(ref rec) = prev.mmr {
+                            if slot.platform.is_none() {
+                                slot.platform = prev.platform.clone().or_else(|| rec.platform.clone());
+                            }
+                            slot.mmr = Some(rec.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let updated_missing = snapshot.players.iter().filter(|e| e.mmr.is_none()).count();
+        snapshot.status_note = if updated_missing > 0 {
+            format!(
+                "Live {} ({} players) — fetching {} MMR...",
+                resolved_playlist.short_label(),
+                humans.len(),
+                updated_missing
             )
-        })
-        .collect();
-
-    let results: Vec<(usize, PlayerMmrRecord)> = std::thread::scope(|s| {
-        let handles: Vec<_> = to_fetch
-            .into_iter()
-            .map(|(idx, name, pid, plat)| {
-                let opts_ref = &opts;
-                s.spawn(move || {
-                    let rec = lookup_player_mmr_with_id(
-                        &name,
-                        pid.as_deref(),
-                        plat.as_deref(),
-                        opts_ref,
-                        false,
-                    );
-                    (idx, rec)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
-    });
-
-    for (idx, rec) in results {
-        if let Some(slot) = snapshot.players.get_mut(idx) {
-            if slot.platform.is_none() {
-                slot.platform = rec.platform.clone();
-            }
-            slot.mmr = Some(rec);
-        }
-    }
-
-    let ok_count = snapshot
-        .players
-        .iter()
-        .filter(|p| p.mmr.as_ref().is_some_and(|m| m.status == "ok"))
-        .count();
-    snapshot.status_note = if ok_count == snapshot.players.len() {
-        format!("Live MMR loaded for all {} players.", ok_count)
-    } else {
-        format!("Live MMR loaded for {}/{} players.", ok_count, snapshot.players.len())
-    };
-    snapshot.scanned_at_ms = now_ms();
-
-    let local_rating = {
-        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-        let lr = snapshot.players.iter().find_map(|p| {
-            let is_local = cfg
-                .local_log
-                .matches_local_player(p.primary_id.as_deref().unwrap_or(""), &p.lookup_name);
-            if !is_local {
-                return None;
-            }
-            p.mmr
-                .as_ref()?
-                .playlists
-                .iter()
-                .find(|pl| pl.key == resolved_playlist)
-                .map(|pl| pl.rating)
-        });
-        if let Some(r) = lr {
-            if cfg.active_local_pre_match_mmr.is_none() {
-                cfg.active_local_pre_match_mmr = Some(r);
-            }
-        }
+        } else {
+            format!("Live {} ready.", resolved_playlist.short_label())
+        };
         cfg.current_players = snapshot.players.clone();
         cfg.last_snapshot = Some(snapshot.clone());
-        lr
-    };
-    if let Some(r) = local_rating {
-        let mut sess = session.lock().unwrap_or_else(|e| e.into_inner());
-        if update_session_playlist_mmr(&mut sess, resolved_playlist, r, None, None) {
-            if let Some(app) = app {
-                let _ = app.emit("rl:session-update", sess.clone());
-            }
-        }
     }
-    if let Some(app) = app {
-        let _ = app.emit("rl:scoreboard-update", &snapshot);
+    app.emit_event("rl:scoreboard-update", snapshot.clone());
+
+    // Enqueue ONLY unresolved players onto the bounded background worker pool and return immediately.
+    for player in snapshot.players.into_iter().filter(|p| p.mmr.is_none()) {
+        let Some(pid) = player.primary_id else {
+            continue;
+        };
+        let in_flight_key = format!("{}:{}", lobby_generation, pid.to_ascii_lowercase());
+        let job = MmrLookupJob {
+            lobby_generation,
+            match_guid_key: guid_key.clone(),
+            in_flight_key,
+            lookup_name: player.lookup_name,
+            primary_id: pid,
+            platform: player.platform,
+            resolved_playlist,
+            opts: opts.clone(),
+        };
+        mmr_dispatcher.enqueue(job);
     }
 }
 
@@ -1692,48 +1936,129 @@ fn emit_and_merge_ocr_scoreboard(
 mod tests {
     use super::*;
     use crate::stats_api::{StatsPlayerInfo, StatsTeamInfo};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
 
-    fn make_live_state(match_guid: &str, players: Vec<StatsPlayerInfo>, blue_score: i32) -> LiveMatchState {
-        LiveMatchState {
-            match_guid: match_guid.to_string(),
-            playlist_id: 11,
-            playlist: PlaylistKey::Ranked2v2,
-            arena: "DFH Stadium".to_string(),
-            is_online: true,
-            is_replay: false,
-            is_overtime: false,
-            has_winner: false,
-            winner_name: None,
-            time_seconds: 240,
-            target_shortcut: Some(0),
-            teams: [
-                StatsTeamInfo {
-                    team_num: 0,
-                    name: "BLUE".into(),
-                    score: blue_score,
-                    color_primary: Some("#29C5FF".into()),
-                    color_secondary: None,
-                },
-                StatsTeamInfo {
-                    team_num: 1,
-                    name: "ORANGE".into(),
-                    score: 0,
-                    color_primary: Some("#FF7A1A".into()),
-                    color_secondary: None,
-                },
-            ],
-            players,
+    #[derive(Clone, Default)]
+    struct TestEmitter {
+        events: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    }
+
+    impl TestEmitter {
+        fn snapshot(&self) -> Vec<(String, serde_json::Value)> {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
         }
     }
 
-    fn make_player(name: &str, pid: &str, team_num: u8, shortcut: u8, is_bot: bool) -> StatsPlayerInfo {
+    impl EventEmitter for TestEmitter {
+        fn emit_event<S: Serialize + Clone>(&self, event: &str, payload: S) {
+            if let Ok(val) = serde_json::to_value(&payload) {
+                self.events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((event.to_string(), val));
+            }
+        }
+    }
+
+    fn unique_pid(tag: u64) -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let id = 76561198000000000u64 + ((ts ^ (tag << 20) ^ n) % 999_999_999);
+        format!("Steam|{id}|0")
+    }
+
+    struct MockMmrServer {
+        base_url: String,
+        request_count: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Drop for MockMmrServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn start_mock_mmr_server(
+        delay: Duration,
+        local_pid_for_1420: Option<String>,
+    ) -> MockMmrServer {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock MMR server");
+        let addr = listener.local_addr().expect("mock local_addr");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking mock server");
+        let request_count = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let req_count_t = request_count.clone();
+        let stop_t = stop.clone();
+        std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let req_count_c = req_count_t.clone();
+                        let local_pid_c = local_pid_for_1420.clone();
+                        std::thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            req_count_c.fetch_add(1, Ordering::SeqCst);
+
+                            if !delay.is_zero() {
+                                std::thread::sleep(delay);
+                            }
+
+                            let is_local = local_pid_c.as_deref().is_some_and(|pid| {
+                                let encoded = pid.replace('|', "%7C");
+                                req.contains(pid) || req.contains(&encoded)
+                            });
+                            let mmr = if is_local { 1420 } else { 1380 };
+                            let body = format!(
+                                r#"{{"playlists":[{{"id":11,"mmr":{mmr},"tier":18,"division":2}}]}}"#
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.flush();
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        MockMmrServer {
+            base_url: format!("http://{addr}"),
+            request_count,
+            stop,
+        }
+    }
+
+    fn make_player(name: &str, pid: &str, team_num: u8, boost: u8) -> StatsPlayerInfo {
         StatsPlayerInfo {
-            name: name.to_string(),
-            primary_id: pid.to_string(),
+            name: name.into(),
+            primary_id: pid.into(),
             platform: Some("steam".into()),
             team_num,
-            shortcut,
-            is_bot,
+            shortcut: team_num,
             score: 100,
             goals: 0,
             assists: 0,
@@ -1741,35 +2066,440 @@ mod tests {
             shots: 1,
             demos: 0,
             touches: 5,
-            boost: Some(50),
-            boosting: false,
+            boost: Some(boost),
+            boosting: boost > 50,
             demolished: false,
+            is_bot: false,
         }
     }
 
-    fn spawn_mock_watcher_mmr_server(expected_requests: usize) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
+    fn make_match_state(
+        guid: &str,
+        players: Vec<StatsPlayerInfo>,
+        scores: (i32, i32),
+        left_color: Option<&str>,
+    ) -> LiveMatchState {
+        LiveMatchState {
+            match_guid: guid.into(),
+            playlist_id: 11,
+            playlist: PlaylistKey::Ranked2v2,
+            arena: "DFH Stadium".into(),
+            is_online: true,
+            is_replay: false,
+            is_overtime: false,
+            has_winner: false,
+            winner_name: None,
+            time_seconds: 295,
+            teams: [
+                StatsTeamInfo {
+                    team_num: 0,
+                    name: "BLUE".into(),
+                    score: scores.0,
+                    color_primary: left_color.map(str::to_string),
+                    color_secondary: None,
+                },
+                StatsTeamInfo {
+                    team_num: 1,
+                    name: "ORANGE".into(),
+                    score: scores.1,
+                    color_primary: None,
+                    color_secondary: None,
+                },
+            ],
+            players,
+            target_shortcut: Some(0),
+        }
+    }
 
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock watcher server");
-        let addr = listener.local_addr().expect("local_addr");
-        let body = r#"{"playlists":[{"id":11,"mmr":1350,"tier":18,"division":1}]}"#;
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            body
+    fn setup_test_harness(
+        base_url: &str,
+        local_pid: Option<&str>,
+    ) -> (
+        TestEmitter,
+        Arc<AtomicBool>,
+        Arc<Mutex<WatcherConfig>>,
+        Arc<Mutex<SessionState>>,
+        Arc<AtomicBool>,
+        Arc<AtomicI32>,
+        MmrLookupDispatcher,
+        Vec<std::thread::JoinHandle<()>>,
+    ) {
+        let emitter = TestEmitter::default();
+        let running = Arc::new(AtomicBool::new(true));
+        let mut cfg = WatcherConfig::default();
+        cfg.mmr_api_base = Some(base_url.to_string());
+        cfg.rapidapi_key = None;
+        cfg.hud_scale_auto_done = true;
+        cfg.local_log = LocalLogInfo {
+            local_primary_id: local_pid.map(str::to_string),
+            local_player_name: local_pid.map(|_| "LocalHero".to_string()),
+            ..LocalLogInfo::default()
+        };
+        let config = Arc::new(Mutex::new(cfg));
+        let session = Arc::new(Mutex::new(SessionState::default()));
+        let stats_in_match = Arc::new(AtomicBool::new(false));
+        let monitor_index = Arc::new(AtomicI32::new(0));
+        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+
+        let (tx, workers) = spawn_mmr_worker_pool(
+            emitter.clone(),
+            running.clone(),
+            config.clone(),
+            session.clone(),
+            in_flight.clone(),
         );
-        let handle = std::thread::spawn(move || {
-            for _ in 0..expected_requests {
-                if let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = [0u8; 1024];
-                    let _ = stream.read(&mut buf);
-                    let _ = stream.write_all(response.as_bytes());
-                    let _ = stream.flush();
-                }
+        let dispatcher = MmrLookupDispatcher { tx, in_flight };
+        (
+            emitter,
+            running,
+            config,
+            session,
+            stats_in_match,
+            monitor_index,
+            dispatcher,
+            workers,
+        )
+    }
+
+    fn shutdown_test_harness(
+        running: Arc<AtomicBool>,
+        dispatcher: MmrLookupDispatcher,
+        workers: Vec<std::thread::JoinHandle<()>>,
+    ) {
+        running.store(false, Ordering::SeqCst);
+        drop(dispatcher);
+        for h in workers {
+            let _ = h.join();
+        }
+    }
+
+    #[test]
+    fn in_flight_deduplication_skips_duplicate_player_enqueues() {
+        let _store_guard = crate::mmr::TEST_STORE_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let server = start_mock_mmr_server(Duration::from_millis(250), None);
+        let (emitter, running, config, session, stats_in_match, monitor_index, dispatcher, workers) =
+            setup_test_harness(&server.base_url, None);
+
+        let p1 = unique_pid(101);
+        let p2 = unique_pid(102);
+        let p3 = unique_pid(103);
+        let p4 = unique_pid(104);
+
+        // Initial 2-player lobby
+        let s1 = make_match_state(
+            "guid-dedup-1",
+            vec![
+                make_player("Alpha", &p1, 0, 33),
+                make_player("Bravo", &p2, 1, 33),
+            ],
+            (0, 0),
+            None,
+        );
+        process_stats_update_state(
+            &emitter,
+            &config,
+            &session,
+            &stats_in_match,
+            &monitor_index,
+            &dispatcher,
+            s1,
+        );
+
+        // Rapid backfill frames while p1 & p2 are still in flight
+        std::thread::sleep(Duration::from_millis(20));
+        let s2 = make_match_state(
+            "guid-dedup-1",
+            vec![
+                make_player("Alpha", &p1, 0, 44),
+                make_player("Bravo", &p2, 1, 44),
+                make_player("Charlie", &p3, 0, 33),
+            ],
+            (0, 0),
+            None,
+        );
+        process_stats_update_state(
+            &emitter,
+            &config,
+            &session,
+            &stats_in_match,
+            &monitor_index,
+            &dispatcher,
+            s2,
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        let s3 = make_match_state(
+            "guid-dedup-1",
+            vec![
+                make_player("Alpha", &p1, 0, 55),
+                make_player("Bravo", &p2, 1, 55),
+                make_player("Charlie", &p3, 0, 40),
+                make_player("Delta", &p4, 1, 33),
+            ],
+            (0, 0),
+            None,
+        );
+        process_stats_update_state(
+            &emitter,
+            &config,
+            &session,
+            &stats_in_match,
+            &monitor_index,
+            &dispatcher,
+            s3,
+        );
+
+        // Wait for all 4 players to resolve
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let resolved = {
+                let cfg = config.lock().unwrap();
+                cfg.last_snapshot
+                    .as_ref()
+                    .map(|s| s.players.iter().filter(|p| p.mmr.is_some()).count())
+                    .unwrap_or(0)
+            };
+            if resolved == 4 {
+                break;
             }
+            assert!(Instant::now() < deadline, "Timed out waiting for 4 players to resolve");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Allow any stray duplicate request a brief window to arrive if there were a bug
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            server.request_count.load(Ordering::SeqCst),
+            4,
+            "Each unique player must trigger exactly 1 HTTP request despite rapid roster changes"
+        );
+
+        shutdown_test_harness(running, dispatcher, workers);
+        crate::mmr::flush_all_stores();
+    }
+
+    #[test]
+    fn stale_results_after_match_destroyed_are_ignored() {
+        let _store_guard = crate::mmr::TEST_STORE_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let p1 = unique_pid(201);
+        let p2 = unique_pid(202);
+        let server = start_mock_mmr_server(Duration::from_millis(300), Some(p1.clone()));
+        let (emitter, running, config, session, stats_in_match, monitor_index, dispatcher, workers) =
+            setup_test_harness(&server.base_url, Some(&p1));
+
+        let s1 = make_match_state(
+            "guid-stale-1",
+            vec![
+                make_player("LocalHero", &p1, 0, 33),
+                make_player("Opponent", &p2, 1, 33),
+            ],
+            (0, 0),
+            None,
+        );
+        handle_stats_event(
+            &emitter,
+            &config,
+            &session,
+            &stats_in_match,
+            &monitor_index,
+            &dispatcher,
+            StatsEvent::UpdateState(s1),
+        );
+
+        let gen_during_match = config.lock().unwrap().lobby_generation;
+        assert!(gen_during_match >= 1);
+
+        // Destroy the match before the 300ms HTTP lookup finishes
+        std::thread::sleep(Duration::from_millis(30));
+        handle_stats_event(
+            &emitter,
+            &config,
+            &session,
+            &stats_in_match,
+            &monitor_index,
+            &dispatcher,
+            StatsEvent::MatchDestroyed,
+        );
+
+        let gen_after_destroy = config.lock().unwrap().lobby_generation;
+        assert_eq!(gen_after_destroy, gen_during_match + 1);
+        let events_after_destroy = emitter.snapshot().len();
+
+        // Wait past the 300ms HTTP delay for workers to complete and discard stale results
+        std::thread::sleep(Duration::from_millis(500));
+
+        {
+            let cfg = config.lock().unwrap();
+            let snap = cfg.last_snapshot.as_ref().expect("idle snapshot present");
+            assert!(!snap.in_match, "Stale lookup must not overwrite idle snapshot");
+            assert!(snap.players.is_empty(), "Idle snapshot must remain empty");
+            assert!(cfg.current_players.is_empty(), "current_players must stay empty");
+            assert!(
+                cfg.active_local_pre_match_mmr.is_none(),
+                "Stale local MMR must not populate active_local_pre_match_mmr"
+            );
+        }
+
+        let events_later = emitter.snapshot();
+        let trailing_updates: Vec<_> = events_later[events_after_destroy..]
+            .iter()
+            .filter(|(name, _)| name == "rl:scoreboard-update" || name == "rl:session-update")
+            .collect();
+        assert!(
+            trailing_updates.is_empty(),
+            "No stale scoreboard or session events should be emitted after MatchDestroyed, got: {:?}",
+            trailing_updates
+        );
+
+        shutdown_test_harness(running, dispatcher, workers);
+        crate::mmr::flush_all_stores();
+    }
+
+    #[test]
+    fn thirty_hz_stream_stays_unblocked_under_two_second_http_delay() {
+        let _store_guard = crate::mmr::TEST_STORE_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let p1 = unique_pid(301);
+        let p2 = unique_pid(302);
+        let p3 = unique_pid(303);
+        let p4 = unique_pid(304);
+        let server = start_mock_mmr_server(Duration::from_secs(2), Some(p1.clone()));
+        let (emitter, running, config, session, stats_in_match, monitor_index, dispatcher, workers) =
+            setup_test_harness(&server.base_url, Some(&p1));
+
+        // Feed 15 frames at 30 Hz (~33ms apart = ~500ms total) while 2-second HTTP lookups are in flight
+        let mut max_frame_ms: f64 = 0.0;
+        for frame in 0..15u8 {
+            let scores = if frame >= 6 { (2, 1) } else { (0, 0) };
+            let left_color = if frame >= 6 { Some("#00FFAA") } else { None };
+            let boost_val = (frame * 6) % 100;
+            let state = make_match_state(
+                "guid-30hz-bench",
+                vec![
+                    make_player("LocalHero", &p1, 0, boost_val),
+                    make_player("Teammate", &p2, 0, 50),
+                    make_player("OppOne", &p3, 1, 75),
+                    make_player("OppTwo", &p4, 1, 100),
+                ],
+                scores,
+                left_color,
+            );
+
+            let t0 = Instant::now();
+            process_stats_update_state(
+                &emitter,
+                &config,
+                &session,
+                &stats_in_match,
+                &monitor_index,
+                &dispatcher,
+                state,
+            );
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if elapsed_ms > max_frame_ms {
+                max_frame_ms = elapsed_ms;
+            }
+            assert!(
+                elapsed_ms < 5.0,
+                "Regression: process_stats_update_state blocked for {:.2} ms on frame {} (must be < 5 ms)",
+                elapsed_ms,
+                frame
+            );
+
+            std::thread::sleep(Duration::from_millis(33));
+        }
+
+        // While 2-second HTTP lookups are STILL in flight (~500ms elapsed), verify live telemetry flowed
+        let mid_events = emitter.snapshot();
+        let boost_count = mid_events
+            .iter()
+            .filter(|(name, _)| name == "rl:boost-update")
+            .count();
+        assert!(
+            boost_count >= 3,
+            "Expected continuous rl:boost-update emissions while MMR HTTP requests are in flight, got {}",
+            boost_count
+        );
+        let saw_score_change_during_flight = mid_events.iter().any(|(name, val)| {
+            name == "rl:scoreboard-update"
+                && val.pointer("/leftTeam/score").and_then(|v| v.as_i64()) == Some(2)
+                && val.pointer("/rightTeam/score").and_then(|v| v.as_i64()) == Some(1)
         });
-        (format!("http://{addr}"), handle)
+        assert!(
+            saw_score_change_during_flight,
+            "Expected score-change rl:scoreboard-update (2-1) while MMR HTTP requests are in flight"
+        );
+
+        // Wait for the 2-second delayed HTTP lookups to complete and merge progressively
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let ok_count = {
+                let cfg = config.lock().unwrap();
+                cfg.last_snapshot
+                    .as_ref()
+                    .map(|s| {
+                        s.players
+                            .iter()
+                            .filter(|p| p.mmr.as_ref().is_some_and(|m| m.status == "ok"))
+                            .count()
+                    })
+                    .unwrap_or(0)
+            };
+            if ok_count == 4 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out waiting for delayed MMR lookups to resolve"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // Verify newer score & team color were preserved across every MMR merge and local MMR updated
+        {
+            let cfg = config.lock().unwrap();
+            let snap = cfg.last_snapshot.as_ref().unwrap();
+            assert_eq!(snap.left_team.score, Some(2));
+            assert_eq!(snap.right_team.score, Some(1));
+            assert_eq!(snap.left_team.primary_color, "#00FFAA");
+            assert_eq!(cfg.current_players.len(), 4);
+            assert!(cfg.current_players.iter().all(|p| p.mmr.is_some()));
+            assert_eq!(cfg.active_local_pre_match_mmr, Some(1420));
+        }
+
+        let all_events = emitter.snapshot();
+        let saw_session_update = all_events.iter().any(|(name, _)| name == "rl:session-update");
+        assert!(
+            saw_session_update,
+            "Expected rl:session-update when local player MMR resolved"
+        );
+        let sess = session.lock().unwrap();
+        let r2_entry = sess.records.get("ranked_2v2").expect("ranked_2v2 session record");
+        assert_eq!(r2_entry.current_mmr, Some(1420));
+
+        shutdown_test_harness(running, dispatcher, workers);
+        crate::mmr::flush_all_stores();
+    }
+
+    #[test]
+    fn worker_pool_stops_cleanly_when_stopped() {
+        let server = start_mock_mmr_server(Duration::from_millis(10), None);
+        let (_emitter, running, _config, _session, _stats_in_match, _monitor_index, dispatcher, workers) =
+            setup_test_harness(&server.base_url, None);
+
+        assert_eq!(workers.len(), MMR_WORKER_POOL_SIZE);
+
+        let t0 = Instant::now();
+        shutdown_test_harness(running, dispatcher, workers);
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "Worker pool should exit promptly when running becomes false and sender closes"
+        );
     }
 
     #[test]
@@ -1781,38 +2511,52 @@ mod tests {
         crate::mmr::clear_cache();
         crate::mmr::reset_test_counters();
 
-        let (base_url, server_handle) = spawn_mock_watcher_mmr_server(5);
+        let server = start_mock_mmr_server(Duration::from_millis(10), None);
+        let (emitter, running, config, session, stats_in_match, monitor_index, dispatcher, workers) =
+            setup_test_harness(&server.base_url, None);
 
-        let mut cfg_init = WatcherConfig::default();
-        cfg_init.mmr_api_base = Some(base_url);
-        cfg_init.hud_scale_auto_done = true;
-        let config = Arc::new(Mutex::new(cfg_init));
-        let session = Arc::new(Mutex::new(SessionState::default()));
-        let stats_in_match = Arc::new(AtomicBool::new(false));
-        let monitor_index = Arc::new(AtomicI32::new(0));
-
+        let mut bot = make_player("Bot1", "Bot|0|0", 1, 50);
+        bot.is_bot = true;
         let players = vec![
-            make_player("[RL] Alpha", "Steam|76561198000010001|0", 0, 0, false),
-            make_player("Bravo", "Steam|76561198000010002|0", 0, 1, false),
-            make_player("Charlie", "Steam|76561198000010003|0", 1, 2, false),
-            make_player("Delta", "Steam|76561198000010004|0", 1, 3, false),
-            make_player("Bot1", "Bot|0|0", 1, 4, true),
+            make_player("[RL] Alpha", "Steam|76561198000010001|0", 0, 50),
+            make_player("Bravo", "Steam|76561198000010002|0", 0, 50),
+            make_player("Charlie", "Steam|76561198000010003|0", 1, 50),
+            make_player("Delta", "Steam|76561198000010004|0", 1, 50),
+            bot,
         ];
-        let state = make_live_state("MATCH-GUID-001", players.clone(), 0);
+        let state = make_match_state("MATCH-GUID-001", players.clone(), (0, 0), None);
 
         // Initial lobby tick should acquire KNOWN_PLAYERS lock to record identities
-        process_stats_update_state_inner(
-            None,
+        process_stats_update_state(
+            &emitter,
             &config,
             &session,
             &stats_in_match,
             &monitor_index,
+            &dispatcher,
             state.clone(),
         );
         assert!(
             crate::mmr::known_players_lock_count() > 0,
             "Initial lobby tick should record player identities"
         );
+
+        // Wait for initial 4 background worker lookups to complete before counting unchanged ticks
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let resolved = {
+                let cfg = config.lock().unwrap();
+                cfg.last_snapshot
+                    .as_ref()
+                    .map(|s| s.players.iter().filter(|p| p.mmr.is_some()).count())
+                    .unwrap_or(0)
+            };
+            if resolved == 4 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Timed out waiting for initial lobby lookups");
+            std::thread::sleep(Duration::from_millis(20));
+        }
 
         // Next 30 ticks with unchanged lobby (including score change on tick 15) must perform ZERO KNOWN_PLAYERS locks
         crate::mmr::reset_test_counters();
@@ -1821,12 +2565,13 @@ mod tests {
             if tick >= 15 {
                 tick_state.teams[0].score = 1;
             }
-            process_stats_update_state_inner(
-                None,
+            process_stats_update_state(
+                &emitter,
                 &config,
                 &session,
                 &stats_in_match,
                 &monitor_index,
+                &dispatcher,
                 tick_state,
             );
         }
@@ -1842,16 +2587,16 @@ mod tests {
             "Echo",
             "Steam|76561198000010005|0",
             0,
-            5,
-            false,
+            50,
         ));
-        let changed_state = make_live_state("MATCH-GUID-001", changed_players, 1);
-        process_stats_update_state_inner(
-            None,
+        let changed_state = make_match_state("MATCH-GUID-001", changed_players, (1, 0), None);
+        process_stats_update_state(
+            &emitter,
             &config,
             &session,
             &stats_in_match,
             &monitor_index,
+            &dispatcher,
             changed_state,
         );
         assert!(
@@ -1859,7 +2604,7 @@ mod tests {
             "Lobby change should trigger identity recording"
         );
 
-        let _ = server_handle.join();
+        shutdown_test_harness(running, dispatcher, workers);
         crate::mmr::flush_all_stores();
     }
 
