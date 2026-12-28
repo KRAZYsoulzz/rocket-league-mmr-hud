@@ -476,7 +476,12 @@ pub fn parse_right_lobby_panel(
 }
 
 /// Detect end-of-match Victory/Defeat banners from OCR text (high confidence, strict match).
-pub fn detect_match_result(boxes: &[OcrTextBox]) -> Option<bool> {
+/// Team-colored banners (`BLUE TEAM WINS` / `ORANGE TEAM WINS`) are resolved against the local
+/// player's assigned team (`local_team`) rather than assuming the local player is always Blue.
+pub fn detect_match_result_for_team(
+    boxes: &[OcrTextBox],
+    local_team: Option<TeamSide>,
+) -> Option<bool> {
     for tb in boxes {
         if tb.mean < 0.70 {
             continue;
@@ -487,7 +492,6 @@ pub fn detect_match_result(boxes: &[OcrTextBox]) -> Option<bool> {
             || up == "WINNER!"
             || up == "YOU WIN"
             || up == "MATCH WON"
-            || up.contains("BLUE TEAM WINS")
         {
             return Some(true);
         }
@@ -495,12 +499,30 @@ pub fn detect_match_result(boxes: &[OcrTextBox]) -> Option<bool> {
             || up == "YOU LOSE"
             || up == "MATCH LOST"
             || up == "ELIMINATED"
-            || up.contains("ORANGE TEAM WINS")
         {
             return Some(false);
         }
+        if up.contains("BLUE TEAM WINS") {
+            return match local_team {
+                Some(TeamSide::Blue) => Some(true),
+                Some(TeamSide::Orange) => Some(false),
+                None => None,
+            };
+        }
+        if up.contains("ORANGE TEAM WINS") {
+            return match local_team {
+                Some(TeamSide::Orange) => Some(true),
+                Some(TeamSide::Blue) => Some(false),
+                None => None,
+            };
+        }
     }
     None
+}
+
+/// Detect end-of-match Victory/Defeat banners from OCR text without team context.
+pub fn detect_match_result(boxes: &[OcrTextBox]) -> Option<bool> {
+    detect_match_result_for_team(boxes, None)
 }
 
 pub fn box_center(b: &[[f32; 2]; 4]) -> (f32, f32) {
@@ -925,6 +947,35 @@ mod tests {
 
         let loss_boxes = vec![mk_box("DEFEAT", 960.0, 260.0, 0.96)];
         assert_eq!(detect_match_result(&loss_boxes), Some(false));
+    }
+
+    #[test]
+    fn resolves_team_win_banners_against_local_team() {
+        let blue_wins = vec![mk_box("BLUE TEAM WINS", 960.0, 260.0, 0.95)];
+        let orange_wins = vec![mk_box("ORANGE TEAM WINS", 960.0, 260.0, 0.95)];
+
+        assert_eq!(
+            detect_match_result_for_team(&blue_wins, Some(TeamSide::Blue)),
+            Some(true)
+        );
+        assert_eq!(
+            detect_match_result_for_team(&orange_wins, Some(TeamSide::Blue)),
+            Some(false)
+        );
+        assert_eq!(
+            detect_match_result_for_team(&orange_wins, Some(TeamSide::Orange)),
+            Some(true)
+        );
+        assert_eq!(
+            detect_match_result_for_team(&blue_wins, Some(TeamSide::Orange)),
+            Some(false)
+        );
+
+        // Unknown local team cannot safely attribute team-colored banners
+        assert_eq!(detect_match_result_for_team(&blue_wins, None), None);
+        assert_eq!(detect_match_result_for_team(&orange_wins, None), None);
+        assert_eq!(detect_match_result(&blue_wins), None);
+        assert_eq!(detect_match_result(&orange_wins), None);
     }
 
     #[test]

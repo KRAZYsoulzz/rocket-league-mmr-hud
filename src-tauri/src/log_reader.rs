@@ -76,6 +76,40 @@ fn extract_token_after<'a>(s: &'a str, marker: &str) -> Option<&'a str> {
     }
 }
 
+/// Extracts `PlayerName=...` while preserving internal spaces in display names
+/// (e.g. `PlayerName=Cool Guy 99 PlayerID=Steam|...`).
+fn extract_player_name(line: &str) -> Option<&str> {
+    let marker = "PlayerName=";
+    let start = line.find(marker)? + marker.len();
+    let rest = &line[start..];
+
+    const DELIMITERS: [&str; 5] = [
+        " PlayerID=",
+        " LoginStatus=",
+        " IsPrimary=",
+        " IsInParty=",
+        " LocalPlayerNum=",
+    ];
+    let mut end = rest.len();
+    for delim in DELIMITERS {
+        if let Some(pos) = rest.find(delim) {
+            if pos < end {
+                end = pos;
+            }
+        }
+    }
+    if let Some(pos) = rest[..end].find(['\r', '\n']) {
+        end = pos;
+    }
+
+    let name = rest[..end].trim().trim_matches('"').trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
 fn apply_launch_log_line(
     line: &str,
     info: &mut LocalLogInfo,
@@ -83,10 +117,8 @@ fn apply_launch_log_line(
 ) {
     // 1. Local primary player ID & display name
     if line.contains("HandleLocalPlayerLoginStatusChanged") {
-        if let Some(name) = extract_token_after(line, "PlayerName=") {
-            if !name.is_empty() {
-                info.local_player_name = Some(name.to_string());
-            }
+        if let Some(name) = extract_player_name(line) {
+            info.local_player_name = Some(name.to_string());
         }
         if let Some(pid) = extract_token_after(line, "PlayerID=") {
             if pid.contains('|') {
@@ -150,6 +182,9 @@ fn apply_launch_log_line(
     }
     if line.contains("LoadMap: MENU_Main_p") || line.contains("Set rich presence to: Main Menu") {
         info.in_main_menu = true;
+        info.active_match_guid = None;
+        info.active_playlist_id = None;
+        info.active_playlist = PlaylistKey::Unknown;
     }
 
     // 5. Local PartyLeaderMMR (when queuing as party leader / solo)
@@ -658,6 +693,33 @@ mod tests {
             steady_elapsed,
             small_append.len(),
             inc_elapsed
+        );
+    }
+
+    #[test]
+    fn parses_spaced_player_name_and_clears_stale_match_state_on_main_menu_preserving_party() {
+        let sample = [
+            "[0005.10] Party: HandleLocalPlayerLoginStatusChanged PlayerName=Cool Guy 99 PlayerID=Steam|76561198025202947|0 LoginStatus=LS_LoggedIn",
+            "[0009.40] Party: Member joined PlayerUID=Steam|76561198136644944|0",
+            "[0109.50] Party: Received game server from notification (v3) Message.Reservation=((ServerName=\"USE1\",Playlist=11,Region=\"USE\"))",
+            "[0115.49] ScriptLog: MatchGUID: 72595D4C11F1FB739CDC8A8D58CD2BB1",
+            "[0420.00] Log: LoadMap: MENU_Main_p",
+        ];
+        let info = parse_launch_log_lines(sample);
+        assert!(info.in_main_menu);
+        assert_eq!(info.local_player_name.as_deref(), Some("Cool Guy 99"));
+        assert_eq!(
+            info.local_primary_id.as_deref(),
+            Some("Steam|76561198025202947|0")
+        );
+        // Stale match state cleared on main menu transition
+        assert_eq!(info.active_match_guid, None);
+        assert_eq!(info.active_playlist_id, None);
+        assert_eq!(info.active_playlist, PlaylistKey::Unknown);
+        // Party membership persists across menu transitions between matches
+        assert_eq!(
+            info.party_member_ids,
+            vec!["Steam|76561198136644944|0".to_string()]
         );
     }
 
