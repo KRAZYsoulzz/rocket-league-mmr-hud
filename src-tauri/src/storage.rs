@@ -11,14 +11,24 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// App data directory under %APPDATA%\rocket-league-mmr-hud
 pub fn data_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("rocket-league-mmr-hud");
+    #[cfg(test)]
+    {
+        let dir = std::env::temp_dir()
+            .join(format!("rocket-league-mmr-hud-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         return dir;
     }
-    let dir = std::env::temp_dir().join("rocket-league-mmr-hud");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    #[cfg(not(test))]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let dir = PathBuf::from(appdata).join("rocket-league-mmr-hud");
+            let _ = fs::create_dir_all(&dir);
+            return dir;
+        }
+        let dir = std::env::temp_dir().join("rocket-league-mmr-hud");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
 }
 
 pub fn state_file() -> PathBuf {
@@ -107,5 +117,28 @@ pub fn append_diag_log(level: &str, category: &str, message: &str, data: Option<
     );
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
         let _ = file.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_dir_is_isolated_from_real_appdata_in_tests() {
+        let dir = data_dir();
+        assert!(
+            dir.starts_with(std::env::temp_dir()),
+            "expected test data_dir {} to live under temp_dir {}",
+            dir.display(),
+            std::env::temp_dir().display()
+        );
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let real_dir = PathBuf::from(appdata).join("rocket-league-mmr-hud");
+            assert_ne!(
+                dir, real_dir,
+                "tests must never resolve to real %APPDATA% data directory"
+            );
+        }
     }
 }
