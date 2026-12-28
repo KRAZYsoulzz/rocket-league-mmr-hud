@@ -10,6 +10,17 @@ interface ChangelogRelease {
 
 const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
+    version: '0.1.23',
+    title: 'Background MMR Pool, Smooth Boost Store & Log Tailer',
+    date: 'Dec 2026',
+    highlights: [
+      'Faster live MMR loading with a dedicated 6-worker background pool and parallel PsyNet + RapidAPI lookups.',
+      'Smooth zero-jank boost telemetry isolated in its own store with backend IPC gating when boost bars are off.',
+      'Incremental Launch.log tailing, bounded debounced cache saves, and spaced player name + team-aware OCR fixes.',
+      'Cleaned up legacy dead backend and frontend code for a leaner, faster overlay.',
+    ],
+  },
+  {
     version: '0.1.22',
     title: 'Launch with Rocket League & Changelog Pop-Up',
     date: 'Dec 2026',
