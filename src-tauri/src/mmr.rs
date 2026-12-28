@@ -133,6 +133,13 @@ fn persist_cache(map: &HashMap<String, PlayerMmrRecord>) {
     }
 }
 
+fn cache_and_persist_record(ckey: String, rec: PlayerMmrRecord) -> PlayerMmrRecord {
+    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(ckey, rec.clone());
+    persist_cache(&guard);
+    rec
+}
+
 fn persist_peaks(map: &HashMap<String, HashMap<String, i32>>) {
     if let Ok(val) = serde_json::to_value(map) {
         let _ = write_json_atomic(&player_peaks_file(), &val);
@@ -769,10 +776,7 @@ pub fn lookup_player_mmr_with_id(
                     fetched_at_sec: now_sec(),
                     from_cache: false,
                 };
-                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(ckey, rec.clone());
-                persist_cache(&guard);
-                return rec;
+                return cache_and_persist_record(ckey, rec);
             }
             Err((st, err)) => {
                 // If RapidAPI is configured and PsyNet lookup failed, fall through to RapidAPI
@@ -788,10 +792,7 @@ pub fn lookup_player_mmr_with_id(
                         fetched_at_sec: now_sec(),
                         from_cache: false,
                     };
-                    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                    guard.insert(ckey, rec.clone());
-                    persist_cache(&guard);
-                    return rec;
+                    return cache_and_persist_record(ckey, rec);
                 }
             }
         }
@@ -817,10 +818,7 @@ pub fn lookup_player_mmr_with_id(
                     fetched_at_sec: now_sec(),
                     from_cache: false,
                 };
-                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(ckey, rec.clone());
-                persist_cache(&guard);
-                return rec;
+                return cache_and_persist_record(ckey, rec);
             }
             Err((st, err)) => {
                 let rec = PlayerMmrRecord {
@@ -834,10 +832,7 @@ pub fn lookup_player_mmr_with_id(
                     fetched_at_sec: now_sec(),
                     from_cache: false,
                 };
-                let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(ckey, rec.clone());
-                persist_cache(&guard);
-                return rec;
+                return cache_and_persist_record(ckey, rec);
             }
         }
     }
@@ -857,10 +852,7 @@ pub fn lookup_player_mmr_with_id(
         fetched_at_sec: now_sec(),
         from_cache: false,
     };
-    let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
-    guard.insert(ckey, rec.clone());
-    persist_cache(&guard);
-    rec
+    cache_and_persist_record(ckey, rec)
 }
 
 pub fn lookup_player_mmr(
@@ -951,6 +943,33 @@ mod tests {
             resolve_to_primary_id("xbox|2535406323093615|0", None).as_deref(),
             Some("XboxOne|2535406323093615|0")
         );
+    }
+
+    #[test]
+    fn cache_and_persist_record_inserts_and_returns_record() {
+        let key = "test:cache_and_persist_record_unit".to_string();
+        let rec = PlayerMmrRecord {
+            lookup_name: "UnitTestPlayer".into(),
+            primary_id: Some("Steam|123456|0".into()),
+            platform: Some("steam".into()),
+            status: "ok".into(),
+            error: None,
+            provider: Some("psynet_live".into()),
+            playlists: vec![],
+            fetched_at_sec: now_sec(),
+            from_cache: false,
+        };
+
+        let returned = cache_and_persist_record(key.clone(), rec);
+        assert_eq!(returned.lookup_name, "UnitTestPlayer");
+        assert_eq!(returned.primary_id.as_deref(), Some("Steam|123456|0"));
+        assert_eq!(returned.status, "ok");
+
+        let mut guard = cache_map().lock().unwrap_or_else(|e| e.into_inner());
+        let stored = guard.remove(&key).expect("expected record in cache_map");
+        assert_eq!(stored.lookup_name, "UnitTestPlayer");
+        assert_eq!(stored.primary_id.as_deref(), Some("Steam|123456|0"));
+        persist_cache(&guard);
     }
 
     #[test]

@@ -1228,18 +1228,7 @@ fn process_stats_update_state(
 
         if !sig_changed && !colors_changed {
             drop(cfg);
-            if let Some(bm) = boost_to_emit {
-                let _ = app.emit("rl:boost-update", json!({ "players": bm }));
-            }
-            if state.has_winner {
-                try_record_stats_match_outcome(
-                    app,
-                    config,
-                    session,
-                    None,
-                    state.winner_name.as_deref(),
-                );
-            }
+            emit_post_lock_stats_updates(app, config, session, boost_to_emit, None, &state);
             return;
         }
 
@@ -1250,19 +1239,14 @@ fn process_stats_update_state(
                 snap.scanned_at_ms = now;
                 let updated = snap.clone();
                 drop(cfg);
-                if let Some(bm) = boost_to_emit {
-                    let _ = app.emit("rl:boost-update", json!({ "players": bm }));
-                }
-                let _ = app.emit("rl:scoreboard-update", &updated);
-                if state.has_winner {
-                    try_record_stats_match_outcome(
-                        app,
-                        config,
-                        session,
-                        None,
-                        state.winner_name.as_deref(),
-                    );
-                }
+                emit_post_lock_stats_updates(
+                    app,
+                    config,
+                    session,
+                    boost_to_emit,
+                    Some(&updated),
+                    &state,
+                );
             }
             return;
         }
@@ -1286,12 +1270,7 @@ fn process_stats_update_state(
         (true, opts, existing, match_changed, boost_emit_later)
     };
 
-    if let Some(bm) = boost_emit_later {
-        let _ = app.emit("rl:boost-update", json!({ "players": bm }));
-    }
-    if state.has_winner {
-        try_record_stats_match_outcome(app, config, session, None, state.winner_name.as_deref());
-    }
+    emit_post_lock_stats_updates(app, config, session, boost_emit_later, None, &state);
 
     if !need_lookup || humans.is_empty() {
         return;
@@ -1398,64 +1377,9 @@ fn process_stats_update_state(
     }
 
     // Fetch ONLY missing players in parallel (typically resolves entire lobby in ~0.3s!)
-    let to_fetch: Vec<(usize, String, Option<String>, Option<String>)> = snapshot
-        .players
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.mmr.is_none())
-        .map(|(i, p)| {
-            (
-                i,
-                p.lookup_name.clone(),
-                p.primary_id.clone(),
-                p.platform.clone(),
-            )
-        })
-        .collect();
-
-    let results: Vec<(usize, PlayerMmrRecord)> = std::thread::scope(|s| {
-        let handles: Vec<_> = to_fetch
-            .into_iter()
-            .map(|(idx, name, pid, plat)| {
-                let opts_ref = &opts;
-                s.spawn(move || {
-                    let rec = lookup_player_mmr_with_id(
-                        &name,
-                        pid.as_deref(),
-                        plat.as_deref(),
-                        opts_ref,
-                        false,
-                    );
-                    (idx, rec)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
+    fetch_and_merge_missing_mmr(&mut snapshot, &opts, |ok_count, total| {
+        format!("Live MMR loaded for {}/{} players.", ok_count, total)
     });
-
-    for (idx, rec) in results {
-        if let Some(slot) = snapshot.players.get_mut(idx) {
-            if slot.platform.is_none() {
-                slot.platform = rec.platform.clone();
-            }
-            slot.mmr = Some(rec);
-        }
-    }
-
-    let ok_count = snapshot
-        .players
-        .iter()
-        .filter(|p| p.mmr.as_ref().is_some_and(|m| m.status == "ok"))
-        .count();
-    snapshot.status_note = if ok_count == snapshot.players.len() {
-        format!("Live MMR loaded for all {} players.", ok_count)
-    } else {
-        format!("Live MMR loaded for {}/{} players.", ok_count, snapshot.players.len())
-    };
-    snapshot.scanned_at_ms = now_ms();
 
     let local_rating = {
         let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
@@ -1563,6 +1487,48 @@ fn emit_and_merge_ocr_scoreboard(
     };
     let _ = app.emit("rl:scoreboard-update", &snapshot);
 
+    fetch_and_merge_missing_mmr(&mut snapshot, &opts, |ok_count, total| {
+        format!(
+            "Loaded {}/{} players (enable Stats API for instant 100% IDs).",
+            ok_count, total
+        )
+    });
+
+    {
+        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
+        cfg.current_players = snapshot.players.clone();
+        cfg.last_snapshot = Some(snapshot.clone());
+    }
+    let _ = app.emit("rl:scoreboard-update", &snapshot);
+}
+
+fn emit_post_lock_stats_updates(
+    app: &AppHandle,
+    config: &Arc<Mutex<WatcherConfig>>,
+    session: &Arc<Mutex<SessionState>>,
+    boost_to_emit: Option<HashMap<String, PlayerBoostTelemetry>>,
+    scoreboard_to_emit: Option<&ScoreboardSnapshot>,
+    state: &LiveMatchState,
+) {
+    if let Some(bm) = boost_to_emit {
+        let _ = app.emit("rl:boost-update", json!({ "players": bm }));
+    }
+    if let Some(updated) = scoreboard_to_emit {
+        let _ = app.emit("rl:scoreboard-update", updated);
+    }
+    if state.has_winner {
+        try_record_stats_match_outcome(app, config, session, None, state.winner_name.as_deref());
+    }
+}
+
+fn fetch_and_merge_missing_mmr_with<FLookup, FPartial>(
+    snapshot: &mut ScoreboardSnapshot,
+    lookup: FLookup,
+    format_partial_note: FPartial,
+) where
+    FLookup: Fn(&str, Option<&str>, Option<&str>) -> PlayerMmrRecord + Sync,
+    FPartial: FnOnce(usize, usize) -> String,
+{
     let to_fetch: Vec<(usize, String, Option<String>, Option<String>)> = snapshot
         .players
         .iter()
@@ -1579,18 +1545,12 @@ fn emit_and_merge_ocr_scoreboard(
         .collect();
 
     let results: Vec<(usize, PlayerMmrRecord)> = std::thread::scope(|s| {
+        let lookup_ref = &lookup;
         let handles: Vec<_> = to_fetch
             .into_iter()
             .map(|(idx, name, pid, plat)| {
-                let opts_ref = &opts;
                 s.spawn(move || {
-                    let rec = lookup_player_mmr_with_id(
-                        &name,
-                        pid.as_deref(),
-                        plat.as_deref(),
-                        opts_ref,
-                        false,
-                    );
+                    let rec = lookup_ref(&name, pid.as_deref(), plat.as_deref());
                     (idx, rec)
                 })
             })
@@ -1613,22 +1573,177 @@ fn emit_and_merge_ocr_scoreboard(
         }
     }
 
+    let total = snapshot.players.len();
     let ok_count = snapshot
         .players
         .iter()
         .filter(|p| p.mmr.as_ref().is_some_and(|m| m.status == "ok"))
         .count();
-    snapshot.status_note = if ok_count == snapshot.players.len() {
+    snapshot.status_note = if ok_count == total {
         format!("Live MMR loaded for all {} players.", ok_count)
     } else {
-        format!("Loaded {}/{} players (enable Stats API for instant 100% IDs).", ok_count, snapshot.players.len())
+        format_partial_note(ok_count, total)
     };
     snapshot.scanned_at_ms = now_ms();
+}
 
-    {
-        let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
-        cfg.current_players = snapshot.players.clone();
-        cfg.last_snapshot = Some(snapshot.clone());
+fn fetch_and_merge_missing_mmr(
+    snapshot: &mut ScoreboardSnapshot,
+    opts: &LookupOptions,
+    format_partial_note: impl FnOnce(usize, usize) -> String,
+) {
+    fetch_and_merge_missing_mmr_with(
+        snapshot,
+        |name, pid, plat| lookup_player_mmr_with_id(name, pid, plat, opts, false),
+        format_partial_note,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    fn make_record(
+        name: &str,
+        primary_id: Option<&str>,
+        platform: Option<&str>,
+        status: &str,
+    ) -> PlayerMmrRecord {
+        PlayerMmrRecord {
+            lookup_name: name.to_string(),
+            primary_id: primary_id.map(str::to_string),
+            platform: platform.map(str::to_string),
+            status: status.to_string(),
+            error: if status == "ok" {
+                None
+            } else {
+                Some("lookup failed".into())
+            },
+            provider: Some("psynet_live".into()),
+            playlists: vec![],
+            fetched_at_sec: 12345,
+            from_cache: false,
+        }
     }
-    let _ = app.emit("rl:scoreboard-update", &snapshot);
+
+    fn make_entry(
+        name: &str,
+        primary_id: Option<&str>,
+        platform: Option<&str>,
+        mmr: Option<PlayerMmrRecord>,
+    ) -> PlayerLiveEntry {
+        PlayerLiveEntry {
+            raw_name: name.to_string(),
+            lookup_name: name.to_string(),
+            primary_id: primary_id.map(str::to_string),
+            platform: platform.map(str::to_string),
+            clan_tag: None,
+            team: "blue".into(),
+            confidence: 1.0,
+            mmr,
+        }
+    }
+
+    fn make_snapshot(players: Vec<PlayerLiveEntry>) -> ScoreboardSnapshot {
+        ScoreboardSnapshot {
+            playlist: "ranked2v2".into(),
+            playlist_label: "Ranked 2v2".into(),
+            playlist_source: "stats_api".into(),
+            header_text: "Ranked 2v2".into(),
+            lobby_signature: "sig".into(),
+            match_guid: None,
+            arena: None,
+            left_team: default_left_theme(),
+            right_team: default_right_theme(),
+            in_match: true,
+            scanned_at_ms: 0,
+            players,
+            status_note: "initial".into(),
+        }
+    }
+
+    #[test]
+    fn fetch_and_merge_backfills_missing_ids_and_preserves_existing_values() {
+        let existing_mmr = make_record("Cached", Some("Steam|1|0"), Some("steam"), "ok");
+        let mut snapshot = make_snapshot(vec![
+            make_entry("Cached", Some("Steam|1|0"), Some("steam"), Some(existing_mmr)),
+            make_entry("MissingAll", None, None, None),
+            make_entry("HasStatsId", Some("Steam|999|0"), Some("steam"), None),
+        ]);
+
+        let lookup_calls = AtomicUsize::new(0);
+        fetch_and_merge_missing_mmr_with(
+            &mut snapshot,
+            |name, _pid, _plat| {
+                lookup_calls.fetch_add(1, Ordering::SeqCst);
+                match name {
+                    "MissingAll" => {
+                        make_record(name, Some("Epic|abc|0"), Some("epic"), "ok")
+                    }
+                    "HasStatsId" => {
+                        make_record(name, Some("Epic|different|0"), Some("epic"), "ok")
+                    }
+                    other => panic!("Unexpected lookup for {}", other),
+                }
+            },
+            |ok, total| format!("Live MMR loaded for {}/{} players.", ok, total),
+        );
+
+        assert_eq!(lookup_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(snapshot.players[1].primary_id.as_deref(), Some("Epic|abc|0"));
+        assert_eq!(snapshot.players[1].platform.as_deref(), Some("epic"));
+        assert_eq!(
+            snapshot.players[1].mmr.as_ref().map(|m| m.status.as_str()),
+            Some("ok")
+        );
+        // Existing Stats API primary_id and platform must not be overwritten
+        assert_eq!(snapshot.players[2].primary_id.as_deref(), Some("Steam|999|0"));
+        assert_eq!(snapshot.players[2].platform.as_deref(), Some("steam"));
+        assert_eq!(snapshot.status_note, "Live MMR loaded for all 3 players.");
+        assert!(snapshot.scanned_at_ms > 0);
+    }
+
+    #[test]
+    fn fetch_and_merge_uses_custom_partial_status_note_formatter() {
+        let mut stats_snap = make_snapshot(vec![
+            make_entry("OkPlayer", Some("Steam|1|0"), Some("steam"), None),
+            make_entry("FailPlayer", Some("Epic|2|0"), Some("epic"), None),
+        ]);
+
+        fetch_and_merge_missing_mmr_with(
+            &mut stats_snap,
+            |name, pid, plat| {
+                let status = if name == "OkPlayer" { "ok" } else { "not_found" };
+                make_record(name, pid, plat, status)
+            },
+            |ok_count, total| format!("Live MMR loaded for {}/{} players.", ok_count, total),
+        );
+        assert_eq!(stats_snap.status_note, "Live MMR loaded for 1/2 players.");
+
+        let mut ocr_snap = make_snapshot(vec![
+            make_entry("OkPlayer", None, None, None),
+            make_entry("FailPlayer", None, None, None),
+        ]);
+        fetch_and_merge_missing_mmr_with(
+            &mut ocr_snap,
+            |name, _pid, _plat| {
+                if name == "OkPlayer" {
+                    make_record(name, Some("Steam|1|0"), Some("steam"), "ok")
+                } else {
+                    make_record(name, None, None, "needs_id_or_key")
+                }
+            },
+            |ok_count, total| {
+                format!(
+                    "Loaded {}/{} players (enable Stats API for instant 100% IDs).",
+                    ok_count, total
+                )
+            },
+        );
+        assert_eq!(
+            ocr_snap.status_note,
+            "Loaded 1/2 players (enable Stats API for instant 100% IDs)."
+        );
+    }
 }
