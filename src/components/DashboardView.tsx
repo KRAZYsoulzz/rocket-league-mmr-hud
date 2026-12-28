@@ -1,24 +1,16 @@
+import { Flame, Layers, Settings, Trophy } from 'lucide-react';
+import { buildClubPalette } from '../lib/colors';
 import {
-  Flame,
-  Layers,
-  Minus,
-  Radio,
-  Settings,
-  Trophy,
-  UserCheck,
-  X,
-} from 'lucide-react';
-import { buildClubPalette, platformBadge } from '../lib/colors';
+  formatBoostDisplay,
+  resolveSessionDisplay,
+  resolveSpecialModePlaylists,
+} from '../lib/hudViewModel';
 import {
   formatArenaName,
   formatMmrDelta,
   getRatingForPlaylist,
   playlistLabel,
   playlistShort,
-  sessionOverallStreak,
-  totalSessionMmrDelta,
-  totalSessionTotals,
-  winRatePercent,
 } from '../lib/playlists';
 import type {
   AppSettings,
@@ -29,6 +21,9 @@ import type {
   SessionState,
   SystemTelemetryStatus,
 } from '../lib/types';
+import { AppHeader } from './AppHeader';
+import { CompPlaylistToggles } from './CompPlaylistToggles';
+import { PlatformBadge } from './PlatformBadge';
 import { RankEmblem } from './RankEmblem';
 
 interface DashboardViewProps {
@@ -43,12 +38,6 @@ interface DashboardViewProps {
   onMinimize: () => void;
   onClose: () => void;
 }
-
-const COMP_OPTIONS: Array<{ key: PlaylistKey; label: string }> = [
-  { key: 'ranked_1v1', label: '1v1' },
-  { key: 'ranked_2v2', label: '2v2' },
-  { key: 'ranked_3v3', label: '3v3' },
-];
 
 export function DashboardView({
   settings,
@@ -73,50 +62,26 @@ export function DashboardView({
   const localName = telemetry?.localPlayerName;
 
   // Match top-right badge behavior: hold last played mode when sitting on menu
-  const lastPlayedPlaylist: PlaylistKey | null = (() => {
-    const recent = session.recentMatches?.[0]?.playlist;
-    if (recent && recent !== 'unknown') return recent;
-    for (const [k, rec] of Object.entries(session.records)) {
-      if (k !== 'unknown' && (rec.wins > 0 || rec.losses > 0)) return k as PlaylistKey;
-    }
-    return null;
-  })();
-  const displayPlaylist: PlaylistKey | null =
-    (hasLobby || settings.playlistOverride !== 'auto') && activePlaylist !== 'unknown'
-      ? activePlaylist
-      : lastPlayedPlaylist;
-
-  const overallTotals = totalSessionTotals(session);
-  const displayRecord = displayPlaylist
-    ? (session.records[displayPlaylist] ?? { wins: 0, losses: 0, streak: 0, mmrDelta: 0 })
-    : {
-        wins: overallTotals.wins,
-        losses: overallTotals.losses,
-        streak: sessionOverallStreak(session),
-        mmrDelta: totalSessionMmrDelta(session),
-      };
+  const { displayPlaylist, displayRecord, activeWinPct } = resolveSessionDisplay({
+    session,
+    activePlaylist,
+    hasLobby,
+    playlistOverride: settings.playlistOverride,
+  });
   const displayRecordLabel = displayPlaylist
     ? `${playlistLabel(displayPlaylist)} Session`
     : 'Total Session';
-  const activeWinPct = winRatePercent(displayRecord.wins, displayRecord.losses);
 
   const altEnabled = (settings.extraModeCompDisplay ?? 'off') !== 'off';
-  const altPlaylists = (settings.extraModeCompPlaylists ?? ['ranked_2v2']).filter(
-    (k): k is PlaylistKey => k === 'ranked_1v1' || k === 'ranked_2v2' || k === 'ranked_3v3',
-  );
-  const showAltRanks = altEnabled && altPlaylists.length > 0;
-
-  const isSpecialMode = !['ranked_1v1', 'ranked_2v2', 'ranked_3v3', 'unknown'].includes(
+  const {
+    selectedCompPlaylists: altPlaylists,
+    primaryDisplayPlaylist,
+    extraColumns,
+  } = resolveSpecialModePlaylists(
     activePlaylist,
+    settings.extraModeCompDisplay,
+    settings.extraModeCompPlaylists,
   );
-  const useReplace =
-    isSpecialMode && settings.extraModeCompDisplay === 'replace' && altPlaylists.length > 0;
-  const primaryDisplayPlaylist = useReplace ? altPlaylists[0] : activePlaylist;
-  const extraColumns = useReplace
-    ? altPlaylists.slice(1)
-    : showAltRanks
-      ? altPlaylists.filter((k) => k !== primaryDisplayPlaylist)
-      : [];
 
   const recentMatches = (session.recentMatches ?? []).slice(0, 6);
 
@@ -157,10 +122,7 @@ export function DashboardView({
         ) : (
           players.map((p) => {
             const r = getRatingForPlaylist(p.mmr?.playlists, primaryDisplayPlaylist);
-            const plat = platformBadge(p.platform ?? p.mmr?.platform);
-            const boostState =
-              settings.showBoost && p.primaryId ? boostByPid[p.primaryId.toLowerCase()] : undefined;
-            const boostPct = boostState ? Math.max(0, Math.min(100, boostState.boost)) : 0;
+            const boost = formatBoostDisplay(boostByPid, p.primaryId, settings.showBoost);
 
             return (
               <div
@@ -180,17 +142,7 @@ export function DashboardView({
                     />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
-                        {plat && (
-                          <span
-                            className={`px-1.5 py-px rounded text-[8.5px] font-bold border leading-none shrink-0 ${plat.cls}`}
-                          >
-                            {plat.label === 'Epic Games'
-                              ? 'Epic'
-                              : plat.label === 'Nintendo Switch'
-                                ? 'Switch'
-                                : plat.label}
-                          </span>
-                        )}
+                        <PlatformBadge platform={p.platform ?? p.mmr?.platform} />
                         <span className="text-[14px] font-bold text-white truncate">
                           {p.lookupName}
                         </span>
@@ -263,24 +215,16 @@ export function DashboardView({
                   </div>
                 </div>
 
-                {boostState && (
+                {boost && (
                   <div className="flex items-center gap-2 pt-0.5">
                     <div className="flex-1 h-[5px] rounded-full bg-white/12 overflow-hidden">
                       <div
-                        className={`h-full rounded-full transition-[width] duration-75 ease-linear ${
-                          boostState.demolished
-                            ? 'bg-rose-500/50'
-                            : boostPct <= 15
-                              ? 'bg-gradient-to-r from-rose-500 to-amber-500'
-                              : boostState.boosting
-                                ? 'bg-gradient-to-r from-orange-500 via-amber-300 to-yellow-100'
-                                : 'bg-gradient-to-r from-orange-500 via-amber-400 to-yellow-200'
-                        }`}
-                        style={{ width: `${boostState.demolished ? 0 : boostPct}%` }}
+                        className={`h-full rounded-full transition-[width] duration-75 ease-linear ${boost.barClass}`}
+                        style={{ width: `${boost.widthPct}%` }}
                       />
                     </div>
                     <span className="font-mono-num text-[11px] font-bold text-amber-200 min-w-[26px] text-right tabular-nums">
-                      {boostState.demolished ? 'KO' : boostPct}
+                      {boost.label}
                     </span>
                   </div>
                 )}
@@ -295,82 +239,45 @@ export function DashboardView({
   return (
     <div className="w-screen h-screen bg-[#060910] text-slate-100 flex flex-col overflow-hidden select-none">
       {/* Header Bar */}
-      <header className="hud-banner-bg drag-region shrink-0 px-4 py-2.5 border-b border-white/10 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <img
-            src="/art/rl-emblem.jpg"
-            alt="ScoreWings"
-            className="w-9 h-9 rounded-lg object-cover border border-sky-400/35 shadow-md shrink-0"
-          />
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="font-display text-[17px] font-bold tracking-wider text-white leading-none">
-                SCOREWINGS
-              </span>
-              <span
-                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-semibold uppercase tracking-wider border ${
-                  statsConnected
-                    ? 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200'
-                    : 'border-sky-400/40 bg-sky-500/15 text-sky-200'
-                }`}
-              >
-                <Radio className="w-2.5 h-2.5" />
-                {statsConnected ? 'Stats API Live' : 'Standby'}
-              </span>
-              {localName && (
-                <span className="inline-flex items-center gap-1 text-[11px] text-slate-300">
-                  <UserCheck className="w-3.5 h-3.5 text-sky-300" />
-                  {localName}
-                </span>
-              )}
-            </div>
-            <div className="text-[11.5px] text-slate-300 mt-0.5 truncate">
-              <span className="font-semibold text-sky-300">{playlistLabel(activePlaylist)}</span>
-              {snapshot.arena ? ` · ${formatArenaName(snapshot.arena)}` : ''}
-            </div>
-          </div>
-        </div>
-
-        <div className="no-drag flex items-center gap-1.5 shrink-0">
-          <button
-            onClick={() => updateSettings({ displayMode: 'overlay' })}
-            title="Switch back to In-Game Overlay Wings"
-            className="px-2.5 py-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25 text-[11px] font-semibold inline-flex items-center gap-1.5 transition"
-          >
-            <Layers className="w-3.5 h-3.5" />
-            Overlay Mode
-          </button>
-          <button
-            onClick={() => onOpenDeck('record')}
-            title="Open Full Session Record & History"
-            className="px-2.5 py-1.5 rounded-md border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10 text-[11px] font-semibold inline-flex items-center gap-1.5 transition"
-          >
-            <Trophy className="w-3.5 h-3.5" />
-            Session
-          </button>
-          <button
-            onClick={() => onOpenDeck('settings')}
-            title="Settings"
-            className="p-1.5 rounded-md border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10 transition"
-          >
-            <Settings className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={onMinimize}
-            title="Minimize"
-            className="p-1.5 rounded-md border border-white/10 bg-black/45 text-slate-300 hover:bg-white/10 transition"
-          >
-            <Minus className="w-3.5 h-3.5" />
-          </button>
-          <button
-            onClick={onClose}
-            title="Close"
-            className="p-1.5 rounded-md border border-white/10 bg-black/45 text-slate-300 hover:bg-rose-500/30 hover:text-rose-200 transition"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </header>
+      <AppHeader
+        variant="dashboard"
+        statsConnected={statsConnected}
+        connectedLabel="Stats API Live"
+        standbyLabel="Standby"
+        localName={localName}
+        activePlaylist={activePlaylist}
+        arena={snapshot.arena}
+        onMinimize={onMinimize}
+        onClose={onClose}
+        closeTitle="Close"
+        actions={
+          <>
+            <button
+              onClick={() => updateSettings({ displayMode: 'overlay' })}
+              title="Switch back to In-Game Overlay Wings"
+              className="px-2.5 py-1.5 rounded-md border border-sky-400/40 bg-sky-500/15 text-sky-100 hover:bg-sky-500/25 text-[11px] font-semibold inline-flex items-center gap-1.5 transition"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Overlay Mode
+            </button>
+            <button
+              onClick={() => onOpenDeck('record')}
+              title="Open Full Session Record & History"
+              className="px-2.5 py-1.5 rounded-md border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10 text-[11px] font-semibold inline-flex items-center gap-1.5 transition"
+            >
+              <Trophy className="w-3.5 h-3.5" />
+              Session
+            </button>
+            <button
+              onClick={() => onOpenDeck('settings')}
+              title="Settings"
+              className="p-1.5 rounded-md border border-white/15 bg-white/5 text-slate-200 hover:bg-white/10 transition"
+            >
+              <Settings className="w-3.5 h-3.5" />
+            </button>
+          </>
+        }
+      />
 
       {/* Main Content */}
       <div className="flex-1 min-h-0 overflow-y-auto rl-scroll p-3 flex flex-col gap-3">
@@ -434,29 +341,13 @@ export function DashboardView({
             >
               {altEnabled ? 'On' : 'Off'}
             </button>
-            {altEnabled &&
-              COMP_OPTIONS.map((opt) => {
-                const active = altPlaylists.includes(opt.key);
-                return (
-                  <button
-                    key={opt.key}
-                    type="button"
-                    onClick={() => {
-                      const next = active
-                        ? altPlaylists.filter((k) => k !== opt.key)
-                        : [...altPlaylists, opt.key];
-                      updateSettings({ extraModeCompPlaylists: next });
-                    }}
-                    className={`px-2 py-1 rounded-md border text-[11px] font-semibold transition ${
-                      active
-                        ? 'border-sky-400/50 bg-sky-500/20 text-sky-100'
-                        : 'border-white/10 bg-black/30 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
+            {altEnabled && (
+              <CompPlaylistToggles
+                selected={altPlaylists}
+                onChange={(next) => updateSettings({ extraModeCompPlaylists: next })}
+                size="md"
+              />
+            )}
           </div>
         </div>
 
