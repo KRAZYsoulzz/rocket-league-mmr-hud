@@ -1,6 +1,3 @@
-use base64::Engine as _;
-use image::codecs::jpeg::JpegEncoder;
-use image::ExtendedColorType;
 use serde::Serialize;
 
 #[cfg(windows)]
@@ -339,96 +336,6 @@ pub fn resize_rgba_bilinear(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usi
         }
     }
     dst
-}
-
-/// Smooth white + neon-green HUD text isolator matching textFirstParser.ts `isolateHudTextRgba`.
-/// Turns low-contrast tan sand / orange walls to black while preserving crisp white and green HUD digits.
-pub fn isolate_hud_text_rgba(rgba: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; rgba.len()];
-    let clamp01 = |x: f32| x.clamp(0.0, 1.0);
-    for (s, d) in rgba.chunks_exact(4).zip(out.chunks_exact_mut(4)) {
-        let r = s[0] as f32;
-        let g = s[1] as f32;
-        let b = s[2] as f32;
-        let max_c = r.max(g).max(b);
-        let min_c = r.min(g).min(b);
-
-        let w_lum = clamp01((min_c - 172.0) / 50.0);
-        let w_sat = clamp01((65.0 - (max_c - min_c)) / 38.0);
-        let white_score = w_lum * w_sat;
-
-        let g_dom = clamp01(((g - r.max(b)) - 22.0) / 48.0);
-        let g_lum = clamp01((g - 132.0) / 56.0);
-        let green_score = g_dom * g_lum;
-
-        let v = (white_score.max(green_score) * 255.0).round().clamp(0.0, 255.0) as u8;
-        d[0] = v;
-        d[1] = v;
-        d[2] = v;
-        d[3] = 255;
-    }
-    out
-}
-
-/// Auto-stretched purple-channel isolator for low-contrast SCOURGE / GALACTIC tier text
-/// sitting on hot-pink Mythic or bright-orange Legendary card headers.
-pub fn isolate_purple_tier_rgba(rgba: &[u8]) -> Vec<u8> {
-    let px_count = rgba.len() / 4;
-    if px_count == 0 {
-        return Vec::new();
-    }
-    let mut scores = vec![0.0f32; px_count];
-    let mut min_s = f32::INFINITY;
-    let mut max_s = f32::NEG_INFINITY;
-    for (p, s) in rgba.chunks_exact(4).enumerate() {
-        let val = (s[2] as f32) - 0.55 * (s[0] as f32) - 0.45 * (s[1] as f32);
-        scores[p] = val;
-        if val < min_s {
-            min_s = val;
-        }
-        if val > max_s {
-            max_s = val;
-        }
-    }
-    let span = (max_s - min_s).max(1.0);
-    let mut out = vec![0u8; rgba.len()];
-    for (p, d) in out.chunks_exact_mut(4).enumerate() {
-        let norm = (scores[p] - min_s) / span;
-        let v = (((norm - 0.45) / 0.55).clamp(0.0, 1.0) * 255.0).round() as u8;
-        d[0] = v;
-        d[1] = v;
-        d[2] = v;
-        d[3] = 255;
-    }
-    out
-}
-
-/// Encodes an RGBA image slice into a compact `data:image/jpeg;base64,...` data URL.
-pub fn encode_rgba_to_jpeg_data_url(
-    rgba: &[u8],
-    width: usize,
-    height: usize,
-    quality: u8,
-) -> Option<String> {
-    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
-        return None;
-    }
-    let mut rgb = Vec::with_capacity(width * height * 3);
-    for px in rgba[..width * height * 4].chunks_exact(4) {
-        rgb.push(px[0]);
-        rgb.push(px[1]);
-        rgb.push(px[2]);
-    }
-    let mut buf: Vec<u8> = Vec::with_capacity(width * height / 3);
-    let mut enc = JpegEncoder::new_with_quality(&mut buf, quality.clamp(30, 95));
-    if enc
-        .encode(&rgb, width as u32, height as u32, ExtendedColorType::Rgb8)
-        .is_err()
-    {
-        return None;
-    }
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
-    Some(format!("data:image/jpeg;base64,{b64}"))
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

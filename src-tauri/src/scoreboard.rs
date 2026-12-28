@@ -503,107 +503,6 @@ pub fn detect_match_result(boxes: &[OcrTextBox]) -> Option<bool> {
     None
 }
 
-/// Extract player names from Rocket League's top-left join feed:
-/// e.g. "KRAZYdako joined the match"
-pub fn parse_join_feed_names(boxes: &[OcrTextBox], image_width: usize, image_height: usize) -> Vec<String> {
-    if image_width == 0 || image_height == 0 {
-        return vec![];
-    }
-    let w = image_width as f32;
-    let h = image_height as f32;
-    let mut found = Vec::new();
-    for tb in boxes {
-        if tb.mean < 0.55 {
-            continue;
-        }
-        let (cx, cy) = box_center(&tb.bbox);
-        let nx = cx / w;
-        let ny = cy / h;
-        // Join feed sits top-left (x <= 0.34, y <= 0.24)
-        if nx > 0.36 || ny > 0.26 {
-            continue;
-        }
-        let raw = tb.text.trim();
-        let low = raw.to_ascii_lowercase();
-        if let Some(pos) = low.find("joined the match") {
-            let name_part = raw[..pos].trim();
-            let (_tag, clean) = split_clan_tag(name_part);
-            if clean.len() >= 2 && !found.iter().any(|x: &String| x.eq_ignore_ascii_case(&clean)) {
-                found.push(clean);
-            }
-        }
-    }
-    found
-}
-
-/// Fast visual heuristic checking whether a full-screen RGBA frame likely has
-/// the Rocket League scoreboard open (centered Blue + Orange banner bands).
-pub fn has_scoreboard_signature(rgba: &[u8], width: usize, height: usize) -> bool {
-    if width < 320 || height < 200 || rgba.len() < width * height * 4 {
-        return false;
-    }
-
-    // RL scoreboard sits in the center X band (~22%..78%), Blue band (~26%..49% Y), Orange band (~51%..74% Y).
-    let x_start = (width * 24) / 100;
-    let x_end = (width * 76) / 100;
-    let step_x = ((x_end - x_start) / 48).max(1);
-
-    let blue_y0 = (height * 26) / 100;
-    let blue_y1 = (height * 48) / 100;
-    let step_by = ((blue_y1 - blue_y0) / 24).max(1);
-
-    let mut blue_hits = 0usize;
-    let mut blue_total = 0usize;
-    let mut y = blue_y0;
-    while y < blue_y1 {
-        let mut x = x_start;
-        while x < x_end {
-            let idx = (y * width + x) * 4;
-            let r = rgba[idx] as i32;
-            let g = rgba[idx + 1] as i32;
-            let b = rgba[idx + 2] as i32;
-            blue_total += 1;
-            if b > 105 && b - r > 35 && b >= g {
-                blue_hits += 1;
-            }
-            x += step_x;
-        }
-        y += step_by;
-    }
-
-    let org_y0 = (height * 51) / 100;
-    let org_y1 = (height * 74) / 100;
-    let step_oy = ((org_y1 - org_y0) / 24).max(1);
-
-    let mut org_hits = 0usize;
-    let mut org_total = 0usize;
-    y = org_y0;
-    while y < org_y1 {
-        let mut x = x_start;
-        while x < x_end {
-            let idx = (y * width + x) * 4;
-            let r = rgba[idx] as i32;
-            let g = rgba[idx + 1] as i32;
-            let b = rgba[idx + 2] as i32;
-            org_total += 1;
-            if r > 125 && r - b > 45 && r > g {
-                org_hits += 1;
-            }
-            x += step_x;
-        }
-        y += step_oy;
-    }
-
-    if blue_total == 0 || org_total == 0 {
-        return false;
-    }
-    let blue_ratio = blue_hits as f32 / blue_total as f32;
-    let org_ratio = org_hits as f32 / org_total as f32;
-
-    // Require strong presence of BOTH team scoreboard bands simultaneously
-    blue_ratio >= 0.14 && org_ratio >= 0.14
-}
-
 pub fn box_center(b: &[[f32; 2]; 4]) -> (f32, f32) {
     let cx = (b[0][0] + b[1][0] + b[2][0] + b[3][0]) * 0.25;
     let cy = (b[0][1] + b[1][1] + b[2][1] + b[3][1]) * 0.25;
@@ -803,119 +702,6 @@ pub fn detect_playlist_from_text(header_text: &str, player_count: usize) -> (Pla
     }
 }
 
-pub fn parse_scoreboard_ocr(
-    boxes: &[OcrTextBox],
-    image_width: usize,
-    image_height: usize,
-) -> Option<ParsedScoreboard> {
-    if image_width == 0 || image_height == 0 || boxes.is_empty() {
-        return None;
-    }
-
-    let w = image_width as f32;
-    let h = image_height as f32;
-
-    // Collect header text from upper band (top 28% of scoreboard area)
-    let mut header_parts: Vec<String> = Vec::new();
-    let mut candidates: Vec<(f32, f32, f32, String)> = Vec::new();
-
-    for tb in boxes {
-        let txt = tb.text.trim();
-        if txt.is_empty() || tb.mean < 0.48 {
-            continue;
-        }
-        let (cx, cy) = box_center(&tb.bbox);
-        let nx = cx / w;
-        let ny = cy / h;
-
-        if ny < 0.27 {
-            header_parts.push(txt.to_string());
-            continue;
-        }
-
-        // Player name column sits on the left half of the centered scoreboard (~0.18..0.49 X).
-        if !(0.14..=0.52).contains(&nx) || !(0.24..=0.80).contains(&ny) {
-            // Still capture playlist hints if they appeared slightly lower
-            let up = txt.to_ascii_uppercase();
-            if up.contains("COMPETITIVE")
-                || up.contains("CASUAL")
-                || up.contains("RUMBLE")
-                || up.contains("HOOPS")
-                || up.contains("DROPSHOT")
-                || up.contains("SNOW DAY")
-                || up.contains("TOURNAMENT")
-            {
-                header_parts.push(txt.to_string());
-            }
-            continue;
-        }
-
-        if is_ignored_scoreboard_token(txt) {
-            continue;
-        }
-
-        // Reject names that are mostly punctuation
-        let alnum_count = txt.chars().filter(|c| c.is_alphanumeric()).count();
-        if alnum_count < 2 {
-            continue;
-        }
-
-        candidates.push((nx, ny, tb.mean, txt.to_string()));
-    }
-
-    // Sort top-to-bottom so Blue team comes before Orange team
-    candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Deduplicate same lookup name keeping highest confidence
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut players: Vec<ParsedPlayerRow> = Vec::new();
-
-    for (_nx, ny, conf, raw) in candidates {
-        let (clan_tag, lookup_name) = split_clan_tag(&raw);
-        let key = lookup_name.to_ascii_lowercase();
-        if key.len() < 2 || seen.contains(&key) {
-            continue;
-        }
-        seen.insert(key);
-        let team = if ny < 0.50 {
-            TeamSide::Blue
-        } else {
-            TeamSide::Orange
-        };
-        players.push(ParsedPlayerRow {
-            raw_name: raw,
-            lookup_name,
-            clan_tag,
-            team,
-            y_norm: ny,
-            confidence: conf,
-        });
-    }
-
-    if players.len() < 2 || players.len() > 8 {
-        return None;
-    }
-
-    let header_text = header_parts.join(" ");
-    let (playlist, source) = detect_playlist_from_text(&header_text, players.len());
-
-    let mut sig_names: Vec<String> = players
-        .iter()
-        .map(|p| p.lookup_name.to_ascii_lowercase())
-        .collect();
-    sig_names.sort();
-    let lobby_signature = format!("{}|{}", playlist.short_label(), sig_names.join(","));
-
-    Some(ParsedScoreboard {
-        playlist,
-        playlist_label: playlist.label().to_string(),
-        playlist_source: source.to_string(),
-        players,
-        header_text,
-        lobby_signature,
-    })
-}
-
 /// Automatically measures Rocket League's in-game HUD/Interface Scale (0.50 .. 1.30) from the
 /// dark center clock box `[ leftBox | 5:00 | rightBox ]` inside a full frame or top-edge strip.
 ///
@@ -1044,10 +830,6 @@ pub fn detect_rl_hud_scale_strip(
     Some((clamped * 100.0).round() / 100.0)
 }
 
-pub fn detect_rl_hud_scale(rgba: &[u8], width: usize, height: usize) -> Option<f32> {
-    detect_rl_hud_scale_strip(rgba, width, height, height)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1137,10 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_join_feed_and_end_match_result() {
-        let join_boxes = vec![mk_box("KRAZYdako joined the match", 140.0, 50.0, 0.94)];
-        assert_eq!(parse_join_feed_names(&join_boxes, 1920, 1080), vec!["KRAZYdako"]);
-
+    fn detects_end_match_result() {
         let win_boxes = vec![mk_box("VICTORY", 960.0, 260.0, 0.97)];
         assert_eq!(detect_match_result(&win_boxes), Some(true));
 
@@ -1176,26 +955,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_2v2_scoreboard_teams_and_skips_stats() {
-        let boxes = vec![
-            mk_box("COMPETITIVE 2v2", 960.0, 120.0, 0.96),
-            mk_box("SCORE", 1120.0, 320.0, 0.95),
-            mk_box("[FLSD] Gage", 520.0, 380.0, 0.95),
-            mk_box("420", 1120.0, 380.0, 0.95),
-            mk_box("DakRL", 520.0, 440.0, 0.94),
-            mk_box("OpponentOne", 520.0, 620.0, 0.93),
-            mk_box("OpponentTwo", 520.0, 680.0, 0.91),
-        ];
-        let parsed = parse_scoreboard_ocr(&boxes, 1920, 1080).expect("should parse scoreboard");
-        assert_eq!(parsed.playlist, PlaylistKey::Ranked2v2);
-        assert_eq!(parsed.players.len(), 4);
-        assert_eq!(parsed.players[0].team, TeamSide::Blue);
-        assert_eq!(parsed.players[0].clan_tag.as_deref(), Some("FLSD"));
-        assert_eq!(parsed.players[0].lookup_name, "Gage");
-        assert_eq!(parsed.players[2].team, TeamSide::Orange);
-    }
-
-    #[test]
     fn samples_custom_club_colors_from_real_rl_match_screenshot() {
         let img_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../public/art/rl-match-preview.jpg");
@@ -1225,8 +984,13 @@ mod tests {
             return;
         }
         let img = image::open(&img_path).expect("open rl-match-preview.jpg").to_rgba8();
-        let scale = detect_rl_hud_scale(img.as_raw(), img.width() as usize, img.height() as usize)
-            .expect("expected detected RL HUD scale");
+        let scale = detect_rl_hud_scale_strip(
+            img.as_raw(),
+            img.width() as usize,
+            img.height() as usize,
+            img.height() as usize,
+        )
+        .expect("expected detected RL HUD scale");
         println!("REAL RL HUD SCALE DETECTED: {scale:.2}");
         assert!((0.72..=0.82).contains(&scale), "unexpected scale {scale}");
     }

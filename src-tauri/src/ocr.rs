@@ -489,35 +489,6 @@ pub fn detect_rgba(rgba: &[u8], width: usize, height: usize) -> OcrDetectResult 
     }
 }
 
-pub fn detect_file(file_path: &str, max_width: usize) -> OcrDetectResult {
-    let t0 = Instant::now();
-    let img = match image::open(file_path) {
-        Ok(i) => i.to_rgba8(),
-        Err(e) => {
-            return OcrDetectResult {
-                ok: false,
-                elapsed_ms: t0.elapsed().as_millis() as u64,
-                texts: vec![],
-                resized_image_width: 0,
-                resized_image_height: 0,
-                engine: "rust_ort_paddle".into(),
-                error: Some(format!("Failed opening image: {e}")),
-            };
-        }
-    };
-    let sw = img.width() as usize;
-    let sh = img.height() as usize;
-    let clamped_max = max_width.clamp(320, 1280);
-    if sw > clamped_max {
-        let dw = clamped_max;
-        let dh = ((sh as f64) * (dw as f64) / (sw as f64)).round().max(32.0) as usize;
-        let resized = resize_rgba_bilinear(img.as_raw(), sw, sh, dw, dh);
-        detect_rgba(&resized, dw, dh)
-    } else {
-        detect_rgba(img.as_raw(), sw, sh)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
