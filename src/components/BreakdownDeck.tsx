@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Activity,
@@ -47,10 +47,13 @@ import type {
   PlayerMmrRecord,
   PlaylistKey,
   ScoreboardSnapshot,
+  SessionMatchSummary,
   SessionState,
   SystemTelemetryStatus,
   UpdaterStatus,
 } from '../lib/types';
+
+const EMPTY_MATCHES: SessionMatchSummary[] = [];
 
 export type DeckTab = 'playlists' | 'record' | 'lookup' | 'settings';
 
@@ -193,40 +196,46 @@ export function BreakdownDeck({
     window.addEventListener('keydown', onKeyDown, true);
   };
 
-  const totals = totalSessionTotals(session);
+  const totals = useMemo(() => totalSessionTotals(session), [session]);
   const totalPct = winRatePercent(totals.wins, totals.losses);
-  const totalMmrDelta = totalSessionMmrDelta(session);
-  const overallStreak = sessionOverallStreak(session);
+  const totalMmrDelta = useMemo(() => totalSessionMmrDelta(session), [session]);
+  const overallStreak = useMemo(() => sessionOverallStreak(session), [session]);
 
   const statsConnected = telemetry?.statsApi?.connected ?? false;
   const localName = telemetry?.localPlayerName;
   const localPid = telemetry?.localPrimaryId;
 
-  const recentMatches = session.recentMatches ?? [];
-  const playedModes = Array.from(
-    new Set(
-      recentMatches
-        .filter((m) => (m.players?.length ?? 0) > 0)
-        .map((m) => m.playlist),
-    ),
+  const recentMatches = session.recentMatches ?? EMPTY_MATCHES;
+  const playedModes = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          recentMatches
+            .filter((m) => (m.players?.length ?? 0) > 0)
+            .map((m) => m.playlist),
+        ),
+      ),
+    [recentMatches],
   );
   const effectiveSquadFilter: PlaylistKey | 'all' =
     squadModeFilter === 'all' || playedModes.includes(squadModeFilter) ? squadModeFilter : 'all';
-  const allSquadStats = aggregateSquadSessionStats(
-    recentMatches,
-    effectiveSquadFilter,
-    localPid,
-    localName,
+  const allSquadStats = useMemo(
+    () => aggregateSquadSessionStats(recentMatches, effectiveSquadFilter, localPid, localName),
+    [recentMatches, effectiveSquadFilter, localPid, localName],
   );
-  const squadStats =
-    squadRosterFilter === 'party'
-      ? allSquadStats.filter((row) => row.isLocal || row.games >= 2)
-      : allSquadStats;
-  const hiddenRandomCount = allSquadStats.length - allSquadStats.filter((row) => row.isLocal || row.games >= 2).length;
-  const filteredMatches =
-    effectiveSquadFilter === 'all'
-      ? recentMatches
-      : recentMatches.filter((m) => m.playlist === effectiveSquadFilter);
+  const partySquadStats = useMemo(
+    () => allSquadStats.filter((row) => row.isLocal || row.games >= 2),
+    [allSquadStats],
+  );
+  const squadStats = squadRosterFilter === 'party' ? partySquadStats : allSquadStats;
+  const hiddenRandomCount = allSquadStats.length - partySquadStats.length;
+  const filteredMatches = useMemo(
+    () =>
+      effectiveSquadFilter === 'all'
+        ? recentMatches
+        : recentMatches.filter((m) => m.playlist === effectiveSquadFilter),
+    [recentMatches, effectiveSquadFilter],
+  );
   const fmtStat = (total: number, games: number, decimals = 1) =>
     squadStatView === 'totals'
       ? String(total)

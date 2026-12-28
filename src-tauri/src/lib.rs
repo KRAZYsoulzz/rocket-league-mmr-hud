@@ -294,6 +294,9 @@ fn state_save(app: AppHandle, state: Value, app_state: State<'_, AppState>) -> b
     if let Some(auto) = state.get("autoScan").and_then(|v| v.as_bool()) {
         app_state.watcher.set_auto_scan(auto);
     }
+    if let Some(show_boost) = state.get("showBoost").and_then(|v| v.as_bool()) {
+        app_state.watcher.set_boost_enabled_and_emit(&app, show_boost);
+    }
     let mut relayout = false;
     if let Some(dm) = state.get("displayMode").and_then(|v| v.as_str()) {
         let next_dash = dm == "dashboard";
@@ -997,6 +1000,9 @@ pub fn run() {
                 if let Some(auto) = saved.get("autoScan").and_then(|v| v.as_bool()) {
                     st_handle.watcher.set_auto_scan(auto);
                 }
+                if let Some(show_boost) = saved.get("showBoost").and_then(|v| v.as_bool()) {
+                    st_handle.watcher.set_boost_enabled(show_boost);
+                }
                 if let Some(idx) = saved.get("monitorIndex").and_then(|v| v.as_i64()) {
                     initial_monitor = idx as i32;
                 }
@@ -1077,21 +1083,25 @@ pub fn run() {
 
             // Warm up PaddleOCR ONNX fallback engine in background
             let models_dir = resolve_models_dir(&handle);
+            let ocr_handle = handle.clone();
             std::thread::Builder::new()
                 .name("rl-paddle-init".into())
-                .spawn(move || match init_engine(&models_dir) {
-                    Ok(ms) => append_diag_log(
-                        "info",
-                        "ocr",
-                        &format!("PaddleOCR ONNX fallback ready in {ms}ms"),
-                        Some(&json!({ "modelsDir": models_dir.to_string_lossy() })),
-                    ),
-                    Err(e) => append_diag_log(
-                        "error",
-                        "ocr",
-                        "PaddleOCR fallback init failed",
-                        Some(&json!({ "error": e })),
-                    ),
+                .spawn(move || {
+                    match init_engine(&models_dir) {
+                        Ok(ms) => append_diag_log(
+                            "info",
+                            "ocr",
+                            &format!("PaddleOCR ONNX fallback ready in {ms}ms"),
+                            Some(&json!({ "modelsDir": models_dir.to_string_lossy() })),
+                        ),
+                        Err(e) => append_diag_log(
+                            "error",
+                            "ocr",
+                            "PaddleOCR fallback init failed",
+                            Some(&json!({ "error": e })),
+                        ),
+                    }
+                    let _ = ocr_handle.emit("rl:ocr-status", ocr::get_status());
                 })
                 .ok();
 

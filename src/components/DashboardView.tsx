@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import {
   Flame,
   Layers,
@@ -8,6 +9,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import { usePlayerBoost } from '../lib/boostStore';
 import { buildClubPalette, platformBadge } from '../lib/colors';
 import {
   formatArenaName,
@@ -22,7 +24,6 @@ import {
 } from '../lib/playlists';
 import type {
   AppSettings,
-  PlayerBoostState,
   PlayerLiveEntry,
   PlaylistKey,
   ScoreboardSnapshot,
@@ -31,11 +32,45 @@ import type {
 } from '../lib/types';
 import { RankEmblem } from './RankEmblem';
 
+export const DashboardBoostBar = memo(function DashboardBoostBar({
+  primaryId,
+  enabled,
+}: {
+  primaryId?: string | null;
+  enabled: boolean;
+}) {
+  const boostState = usePlayerBoost(primaryId, enabled);
+  if (!boostState) return null;
+
+  const boostPct = Math.max(0, Math.min(100, boostState.boost));
+
+  return (
+    <div className="flex items-center gap-2 pt-0.5">
+      <div className="flex-1 h-[5px] rounded-full bg-white/12 overflow-hidden">
+        <div
+          className={`h-full rounded-full transition-[width] duration-75 ease-linear ${
+            boostState.demolished
+              ? 'bg-rose-500/50'
+              : boostPct <= 15
+                ? 'bg-gradient-to-r from-rose-500 to-amber-500'
+                : boostState.boosting
+                  ? 'bg-gradient-to-r from-orange-500 via-amber-300 to-yellow-100'
+                  : 'bg-gradient-to-r from-orange-500 via-amber-400 to-yellow-200'
+          }`}
+          style={{ width: `${boostState.demolished ? 0 : boostPct}%` }}
+        />
+      </div>
+      <span className="font-mono-num text-[11px] font-bold text-amber-200 min-w-[26px] text-right tabular-nums">
+        {boostState.demolished ? 'KO' : boostPct}
+      </span>
+    </div>
+  );
+});
+
 interface DashboardViewProps {
   settings: AppSettings;
   updateSettings: (patch: Partial<AppSettings>) => void;
   snapshot: ScoreboardSnapshot;
-  boostByPid: Record<string, PlayerBoostState>;
   session: SessionState;
   telemetry: SystemTelemetryStatus | null;
   activePlaylist: PlaylistKey;
@@ -54,7 +89,6 @@ export function DashboardView({
   settings,
   updateSettings,
   snapshot,
-  boostByPid,
   session,
   telemetry,
   activePlaylist,
@@ -158,9 +192,6 @@ export function DashboardView({
           players.map((p) => {
             const r = getRatingForPlaylist(p.mmr?.playlists, primaryDisplayPlaylist);
             const plat = platformBadge(p.platform ?? p.mmr?.platform);
-            const boostState =
-              settings.showBoost && p.primaryId ? boostByPid[p.primaryId.toLowerCase()] : undefined;
-            const boostPct = boostState ? Math.max(0, Math.min(100, boostState.boost)) : 0;
 
             return (
               <div
@@ -263,27 +294,7 @@ export function DashboardView({
                   </div>
                 </div>
 
-                {boostState && (
-                  <div className="flex items-center gap-2 pt-0.5">
-                    <div className="flex-1 h-[5px] rounded-full bg-white/12 overflow-hidden">
-                      <div
-                        className={`h-full rounded-full transition-[width] duration-75 ease-linear ${
-                          boostState.demolished
-                            ? 'bg-rose-500/50'
-                            : boostPct <= 15
-                              ? 'bg-gradient-to-r from-rose-500 to-amber-500'
-                              : boostState.boosting
-                                ? 'bg-gradient-to-r from-orange-500 via-amber-300 to-yellow-100'
-                                : 'bg-gradient-to-r from-orange-500 via-amber-400 to-yellow-200'
-                        }`}
-                        style={{ width: `${boostState.demolished ? 0 : boostPct}%` }}
-                      />
-                    </div>
-                    <span className="font-mono-num text-[11px] font-bold text-amber-200 min-w-[26px] text-right tabular-nums">
-                      {boostState.demolished ? 'KO' : boostPct}
-                    </span>
-                  </div>
-                )}
+                <DashboardBoostBar primaryId={p.primaryId} enabled={settings.showBoost} />
               </div>
             );
           })

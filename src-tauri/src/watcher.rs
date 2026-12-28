@@ -184,6 +184,7 @@ pub struct WatcherController {
     manual_scan_flag: Arc<AtomicBool>,
     tab_hint_until_ms: Arc<AtomicU64>,
     stats_in_match: Arc<AtomicBool>,
+    boost_enabled: Arc<AtomicBool>,
     config: Arc<Mutex<WatcherConfig>>,
     pub session: Arc<Mutex<SessionState>>,
 }
@@ -196,9 +197,31 @@ impl Default for WatcherController {
             manual_scan_flag: Arc::new(AtomicBool::new(false)),
             tab_hint_until_ms: Arc::new(AtomicU64::new(0)),
             stats_in_match: Arc::new(AtomicBool::new(false)),
+            boost_enabled: Arc::new(AtomicBool::new(true)),
             config: Arc::new(Mutex::new(WatcherConfig::default())),
             session: Arc::new(Mutex::new(load_session())),
         }
+    }
+}
+
+fn compute_boost_emit(
+    cfg: &mut WatcherConfig,
+    boost_enabled: bool,
+    live_boost: HashMap<String, PlayerBoostTelemetry>,
+    now: u64,
+) -> Option<HashMap<String, PlayerBoostTelemetry>> {
+    if !boost_enabled {
+        cfg.last_boost_payload.clear();
+        cfg.last_boost_emit_ms = 0;
+        return None;
+    }
+
+    if live_boost != cfg.last_boost_payload && now.saturating_sub(cfg.last_boost_emit_ms) >= 70 {
+        cfg.last_boost_emit_ms = now;
+        cfg.last_boost_payload = live_boost.clone();
+        Some(live_boost)
+    } else {
+        None
     }
 }
 
@@ -282,6 +305,43 @@ impl WatcherController {
     pub fn set_auto_scan(&self, enabled: bool) {
         let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
         cfg.auto_scan = enabled;
+    }
+
+    pub fn is_boost_enabled(&self) -> bool {
+        self.boost_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Updates `boost_enabled` and clears cached boost state on any state transition.
+    /// Returns `Some(json!({ "players": {} }))` when transitioning from enabled to disabled
+    /// so the caller can emit one clear payload to the WebView.
+    pub fn set_boost_enabled(&self, enabled: bool) -> Option<serde_json::Value> {
+        let prev = self.boost_enabled.swap(enabled, Ordering::SeqCst);
+        if prev != enabled {
+            let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+            cfg.last_boost_payload.clear();
+            cfg.last_boost_emit_ms = 0;
+        }
+        if prev && !enabled {
+            Some(json!({ "players": {} }))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_boost_enabled_and_emit(&self, app: &AppHandle, enabled: bool) {
+        if let Some(clear_payload) = self.set_boost_enabled(enabled) {
+            let _ = app.emit("rl:boost-update", clear_payload);
+        }
+    }
+
+    pub fn next_boost_payload(
+        &self,
+        live_boost: HashMap<String, PlayerBoostTelemetry>,
+        now: u64,
+    ) -> Option<HashMap<String, PlayerBoostTelemetry>> {
+        let enabled = self.boost_enabled.load(Ordering::Relaxed);
+        let mut cfg = self.config.lock().unwrap_or_else(|e| e.into_inner());
+        compute_boost_emit(&mut cfg, enabled, live_boost, now)
     }
 
     pub fn set_monitor_index(&self, idx: i32) {
@@ -374,6 +434,7 @@ impl WatcherController {
             let config = self.config.clone();
             let session = self.session.clone();
             let stats_in_match = self.stats_in_match.clone();
+            let boost_enabled = self.boost_enabled.clone();
             let monitor_index = self.monitor_index.clone();
             let app_stats = app.clone();
 
@@ -403,6 +464,7 @@ impl WatcherController {
                             &config,
                             &session,
                             &stats_in_match,
+                            &boost_enabled,
                             &monitor_index,
                             event,
                         );
@@ -739,6 +801,7 @@ fn handle_stats_event(
     config: &Arc<Mutex<WatcherConfig>>,
     session: &Arc<Mutex<SessionState>>,
     stats_in_match: &Arc<AtomicBool>,
+    boost_enabled: &Arc<AtomicBool>,
     monitor_index: &Arc<AtomicI32>,
     event: StatsEvent,
 ) {
@@ -778,7 +841,7 @@ fn handle_stats_event(
         StatsEvent::MatchDestroyed => {
             stats_in_match.store(false, Ordering::SeqCst);
             let idle = empty_idle_snapshot("Match ended — ready for next match.");
-            {
+            let should_clear_boost = {
                 let mut cfg = config.lock().unwrap_or_else(|e| e.into_inner());
                 cfg.stats_status.in_match = false;
                 cfg.stats_status.last_event = Some("MatchDestroyed".into());
@@ -787,11 +850,16 @@ fn handle_stats_event(
                 cfg.current_players.clear();
                 cfg.active_local_pre_match_mmr = None;
                 cfg.active_player_stats.clear();
+                let had_boost = !cfg.last_boost_payload.is_empty();
                 cfg.last_boost_payload.clear();
+                cfg.last_boost_emit_ms = 0;
                 cfg.last_snapshot = Some(idle.clone());
                 cfg.active_source = "idle".into();
+                had_boost || boost_enabled.load(Ordering::Relaxed)
+            };
+            if should_clear_boost {
+                let _ = app.emit("rl:boost-update", json!({ "players": {} }));
             }
-            let _ = app.emit("rl:boost-update", json!({ "players": {} }));
             let _ = app.emit("rl:scoreboard-update", &idle);
             emit_system_status(app, config);
         }
@@ -807,7 +875,15 @@ fn handle_stats_event(
             emit_system_status(app, config);
         }
         StatsEvent::UpdateState(state) => {
-            process_stats_update_state(app, config, session, stats_in_match, monitor_index, state);
+            process_stats_update_state(
+                app,
+                config,
+                session,
+                stats_in_match,
+                boost_enabled,
+                monitor_index,
+                state,
+            );
         }
     }
 }
@@ -974,6 +1050,7 @@ fn process_stats_update_state(
     config: &Arc<Mutex<WatcherConfig>>,
     session: &Arc<Mutex<SessionState>>,
     stats_in_match: &Arc<AtomicBool>,
+    boost_enabled: &Arc<AtomicBool>,
     monitor_index: &Arc<AtomicI32>,
     state: LiveMatchState,
 ) {
@@ -1136,6 +1213,7 @@ fn process_stats_update_state(
         cfg.active_source = "stats_api".into();
 
         // Snapshot latest human scoreboard stats for MatchEnded history (preserves score/goals/assists/saves/shots/demos)
+        let emit_boost_active = boost_enabled.load(Ordering::Relaxed);
         let mut live_stats: Vec<MatchPlayerStats> = Vec::with_capacity(humans.len());
         let mut live_boost: HashMap<String, PlayerBoostTelemetry> = HashMap::new();
         for target_team in [my_team_num, opp_team_num] {
@@ -1160,15 +1238,17 @@ fn process_stats_update_state(
                     demos: p.demos,
                     touches: p.touches,
                 });
-                if let Some(boost) = p.boost {
-                    live_boost.insert(
-                        p.primary_id.to_ascii_lowercase(),
-                        PlayerBoostTelemetry {
-                            boost,
-                            boosting: p.boosting,
-                            demolished: p.demolished,
-                        },
-                    );
+                if emit_boost_active {
+                    if let Some(boost) = p.boost {
+                        live_boost.insert(
+                            p.primary_id.to_ascii_lowercase(),
+                            PlayerBoostTelemetry {
+                                boost,
+                                boosting: p.boosting,
+                                demolished: p.demolished,
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1205,17 +1285,9 @@ fn process_stats_update_state(
             });
         }
 
-        // Throttled lightweight boost telemetry emit (~14 Hz max, only when values actually change)
+        // Throttled lightweight boost telemetry emit (~14 Hz max, only when enabled and values actually change)
         let now = now_ms();
-        let boost_to_emit = if live_boost != cfg.last_boost_payload
-            && now.saturating_sub(cfg.last_boost_emit_ms) >= 70
-        {
-            cfg.last_boost_emit_ms = now;
-            cfg.last_boost_payload = live_boost.clone();
-            Some(live_boost)
-        } else {
-            None
-        };
+        let boost_to_emit = compute_boost_emit(&mut cfg, emit_boost_active, live_boost, now);
 
         // Check if roster, colors, or match changed — skip redundant 30Hz emissions!
         let sig_changed = cfg.last_lobby_sig != lobby_sig;
@@ -1631,4 +1703,62 @@ fn emit_and_merge_ocr_scoreboard(
         cfg.last_snapshot = Some(snapshot.clone());
     }
     let _ = app.emit("rl:scoreboard-update", &snapshot);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_boost(val: u8, boosting: bool) -> HashMap<String, PlayerBoostTelemetry> {
+        let mut map = HashMap::new();
+        map.insert(
+            "steam|76561198025202947|0".to_string(),
+            PlayerBoostTelemetry {
+                boost: val,
+                boosting,
+                demolished: false,
+            },
+        );
+        map
+    }
+
+    #[test]
+    fn boost_gating_suppresses_when_disabled_and_clears_on_transition() {
+        let controller = WatcherController::default();
+        assert!(controller.is_boost_enabled());
+
+        // Enabled: emits on first tick, enforces 70ms throttle, skips identical values
+        let emitted = controller.next_boost_payload(sample_boost(80, true), 1_000);
+        assert!(emitted.is_some());
+
+        // Within 70ms throttle -> suppressed
+        let throttled = controller.next_boost_payload(sample_boost(75, true), 1_050);
+        assert!(throttled.is_none());
+
+        // After 70ms but identical values -> suppressed
+        let unchanged = controller.next_boost_payload(sample_boost(80, true), 1_100);
+        assert!(unchanged.is_none());
+
+        // After 70ms with changed value -> emitted
+        let changed = controller.next_boost_payload(sample_boost(65, false), 1_100);
+        assert!(changed.is_some());
+
+        // Transition true -> false emits one empty clear payload
+        let clear = controller.set_boost_enabled(false);
+        assert_eq!(clear, Some(json!({ "players": {} })));
+        assert!(!controller.is_boost_enabled());
+
+        // Redundant false -> false does not emit another clear payload
+        assert_eq!(controller.set_boost_enabled(false), None);
+
+        // While disabled, all boost ticks are suppressed (0 emissions)
+        assert!(controller.next_boost_payload(sample_boost(50, true), 2_000).is_none());
+        assert!(controller.next_boost_payload(sample_boost(25, false), 3_000).is_none());
+
+        // Re-enabling clears cached state and resumes immediate emission on next tick
+        assert_eq!(controller.set_boost_enabled(true), None);
+        assert!(controller.is_boost_enabled());
+        let resumed = controller.next_boost_payload(sample_boost(65, false), 3_010);
+        assert!(resumed.is_some());
+    }
 }

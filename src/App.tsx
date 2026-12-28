@@ -3,13 +3,13 @@ import { BreakdownDeck, type DeckTab } from './components/BreakdownDeck';
 import { ChangelogModal } from './components/ChangelogModal';
 import { DashboardView } from './components/DashboardView';
 import { HudWings } from './components/HudWings';
-import { DEMO_BOOST, DEMO_SESSION, DEMO_SNAPSHOT } from './lib/playlists';
+import { clearBoostStore, ensureBoostListener } from './lib/boostStore';
+import { DEMO_SESSION, DEMO_SNAPSHOT } from './lib/playlists';
 import { bridge, isTauri, listenSafe } from './lib/tauriBridge';
 import type {
   AppSettings,
   MonitorInfo,
   OcrStatus,
-  PlayerBoostState,
   PlayerMmrRecord,
   PlaylistKey,
   ScoreboardSnapshot,
@@ -86,9 +86,6 @@ export default function App() {
   // Cached local player ratings (for Session Record rank emblems even outside a match)
   const [localPlayerMmr, setLocalPlayerMmr] = useState<PlayerMmrRecord | null>(null);
   const fetchedLocalPidRef = useRef<string>('');
-  const [boostByPid, setBoostByPid] = useState<Record<string, PlayerBoostState>>(
-    inDesktop ? {} : DEMO_BOOST,
-  );
 
   // Manual lookup state
   const [lookupInput, setLookupInput] = useState('');
@@ -103,10 +100,11 @@ export default function App() {
 
   useEffect(() => {
     let unsubs: Array<() => void> = [];
-    let timer: number | undefined;
+    let cancelled = false;
 
     (async () => {
       if (!inDesktop) return;
+      const unsubBoost = ensureBoostListener();
       const [saved, sess, mons, ocr, sys, curSnap, ver] = await Promise.all([
         bridge.loadState(),
         bridge.getSession(),
@@ -116,8 +114,15 @@ export default function App() {
         bridge.getSnapshot(),
         bridge.getAppVersion(),
       ]);
+      if (cancelled) {
+        unsubBoost();
+        return;
+      }
 
-      if (saved) setSettings((prev) => ({ ...prev, ...saved }));
+      if (saved) {
+        setSettings((prev) => ({ ...prev, ...saved }));
+        if (saved.showBoost === false) clearBoostStore();
+      }
       if (sess) setSession(sess);
       if (mons) setMonitors(mons);
       if (ocr) setOcrStatus(ocr);
@@ -137,9 +142,12 @@ export default function App() {
         if (curSnap.players[0]) setSelectedPlayer(curSnap.players[0].lookupName);
       }
 
-      unsubs = await Promise.all([
+      const listeners = await Promise.all([
         listenSafe<ScoreboardSnapshot>('rl:scoreboard-update', (data) => {
           setSnapshot(data);
+          if (!data.inMatch && data.players.length === 0) {
+            clearBoostStore();
+          }
           if (data.players.length > 0) {
             setSelectedPlayer((prev) =>
               data.players.some((p) => p.lookupName === prev) ? prev : data.players[0].lookupName,
@@ -149,9 +157,7 @@ export default function App() {
           }
         }),
         listenSafe<SessionState>('rl:session-update', (s) => setSession(s)),
-        listenSafe<{ players: Record<string, PlayerBoostState> }>('rl:boost-update', (b) =>
-          setBoostByPid(b.players ?? {}),
-        ),
+        listenSafe<OcrStatus>('rl:ocr-status', (s) => setOcrStatus(s)),
         listenSafe<SystemTelemetryStatus>('rl:system-status', (t) => setTelemetry(t)),
         listenSafe<{ scale: number; forced?: boolean }>('rl:hud-scale-detected', (p) => {
           if (typeof p.scale !== 'number' || p.scale < 0.5 || p.scale > 1.3) return;
@@ -185,16 +191,16 @@ export default function App() {
           });
         }),
       ]);
-
-      timer = window.setInterval(async () => {
-        const [s, t] = await Promise.all([bridge.ocrStatus(), bridge.getSystemStatus()]);
-        if (s) setOcrStatus(s);
-        if (t) setTelemetry(t);
-      }, 3000);
+      if (cancelled) {
+        unsubBoost();
+        listeners.forEach((fn) => fn());
+        return;
+      }
+      unsubs = [unsubBoost, ...listeners];
     })();
 
     return () => {
-      if (timer != null) window.clearInterval(timer);
+      cancelled = true;
       unsubs.forEach((fn) => fn());
     };
   }, [inDesktop]);
@@ -275,6 +281,9 @@ export default function App() {
       }
       if ('opacity' in patch) {
         void bridge.setOpacity(next.opacity);
+      }
+      if ('showBoost' in patch && !next.showBoost) {
+        clearBoostStore();
       }
       if ('hotkeys' in patch && next.hotkeys) {
         void bridge.setHotkeys(
@@ -381,7 +390,6 @@ export default function App() {
             settings={settings}
             updateSettings={updateSettings}
             snapshot={snapshot}
-            boostByPid={boostByPid}
             session={session}
             telemetry={telemetry}
             activePlaylist={activePlaylist}
@@ -400,7 +408,6 @@ export default function App() {
         inDesktop={inDesktop}
         settings={settings}
         snapshot={snapshot}
-        boostByPid={boostByPid}
         session={session}
         telemetry={telemetry}
         activePlaylist={activePlaylist}
@@ -419,7 +426,6 @@ export default function App() {
           inDesktop={inDesktop}
           settings={settings}
           snapshot={snapshot}
-          boostByPid={boostByPid}
           session={session}
           telemetry={telemetry}
           activePlaylist={activePlaylist}

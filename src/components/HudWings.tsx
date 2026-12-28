@@ -1,4 +1,6 @@
+import { memo } from 'react';
 import { Flame, Maximize2 } from 'lucide-react';
+import { usePlayerBoost } from '../lib/boostStore';
 import { buildWingSurfaceStyle, platformBadge } from '../lib/colors';
 import {
   formatMmrDelta,
@@ -12,7 +14,6 @@ import {
 } from '../lib/playlists';
 import type {
   AppSettings,
-  PlayerBoostState,
   PlayerLiveEntry,
   PlaylistKey,
   ScoreboardSnapshot,
@@ -20,11 +21,86 @@ import type {
   SystemTelemetryStatus,
 } from '../lib/types';
 
+export const HudBoostBadge = memo(function HudBoostBadge({
+  primaryId,
+  enabled,
+  isSolo,
+  isDuo,
+}: {
+  primaryId?: string | null;
+  enabled: boolean;
+  isSolo: boolean;
+  isDuo: boolean;
+}) {
+  const boostState = usePlayerBoost(primaryId, enabled);
+  if (!boostState) return null;
+
+  const boostPct = Math.max(0, Math.min(100, boostState.boost));
+  const boostColor = boostState.demolished
+    ? 'text-rose-400'
+    : boostPct <= 15
+      ? 'text-rose-300'
+      : boostState.boosting || boostPct >= 85
+        ? 'text-amber-200'
+        : 'text-amber-300/95';
+
+  return (
+    <span
+      className={`font-mono-num font-bold whitespace-nowrap shrink-0 tabular-nums ${
+        isSolo
+          ? 'text-[12.5px] min-w-[28px]'
+          : isDuo
+            ? 'text-[11px] min-w-[24px]'
+            : 'text-[10px] min-w-[22px]'
+      } ${boostColor}`}
+      title={`Live boost: ${boostState.demolished ? 'Demolished' : `${boostPct}`}`}
+    >
+      {boostState.demolished ? 'KO' : boostPct}
+    </span>
+  );
+});
+
+export const HudBoostBar = memo(function HudBoostBar({
+  primaryId,
+  enabled,
+  isSolo,
+  align,
+}: {
+  primaryId?: string | null;
+  enabled: boolean;
+  isSolo: boolean;
+  align: 'left' | 'right';
+}) {
+  const boostState = usePlayerBoost(primaryId, enabled);
+  if (!boostState) return null;
+
+  const boostPct = Math.max(0, Math.min(100, boostState.boost));
+  const boostBarGrad = boostState.demolished
+    ? 'bg-rose-500/50'
+    : boostPct <= 15
+      ? 'bg-gradient-to-r from-rose-500 to-amber-500'
+      : boostState.boosting
+        ? 'bg-gradient-to-r from-orange-500 via-amber-300 to-yellow-100 shadow-[0_0_8px_rgba(251,191,36,0.75)]'
+        : 'bg-gradient-to-r from-orange-500 via-amber-400 to-yellow-200';
+
+  return (
+    <div
+      className={`w-full rounded-full bg-white/12 overflow-hidden flex ${
+        isSolo ? 'h-[4px]' : 'h-[3px]'
+      } ${align === 'left' ? 'justify-end' : 'justify-start'}`}
+    >
+      <div
+        className={`h-full rounded-full transition-[width] duration-75 ease-linear ${boostBarGrad}`}
+        style={{ width: `${boostState.demolished ? 0 : boostPct}%` }}
+      />
+    </div>
+  );
+});
+
 interface HudWingsProps {
   inDesktop: boolean;
   settings: AppSettings;
   snapshot: ScoreboardSnapshot;
-  boostByPid: Record<string, PlayerBoostState>;
   session: SessionState;
   telemetry: SystemTelemetryStatus | null;
   activePlaylist: PlaylistKey;
@@ -37,7 +113,6 @@ export function HudWings({
   inDesktop,
   settings,
   snapshot,
-  boostByPid,
   session,
   telemetry,
   activePlaylist,
@@ -173,37 +248,14 @@ export function HudWings({
       </span>
     );
 
-    const boostState =
-      settings.showBoost && p.primaryId ? boostByPid[p.primaryId.toLowerCase()] : undefined;
-    const boostPct = boostState ? Math.max(0, Math.min(100, boostState.boost)) : 0;
-    const boostColor = boostState?.demolished
-      ? 'text-rose-400'
-      : boostPct <= 15
-        ? 'text-rose-300'
-        : boostState?.boosting || boostPct >= 85
-          ? 'text-amber-200'
-          : 'text-amber-300/95';
-    const boostBarGrad = boostState?.demolished
-      ? 'bg-rose-500/50'
-      : boostPct <= 15
-        ? 'bg-gradient-to-r from-rose-500 to-amber-500'
-        : boostState?.boosting
-          ? 'bg-gradient-to-r from-orange-500 via-amber-300 to-yellow-100 shadow-[0_0_8px_rgba(251,191,36,0.75)]'
-          : 'bg-gradient-to-r from-orange-500 via-amber-400 to-yellow-200';
-    const boostNumEl = boostState ? (
-      <span
-        className={`font-mono-num font-bold whitespace-nowrap shrink-0 tabular-nums ${
-          isSolo
-            ? 'text-[12.5px] min-w-[28px]'
-            : isDuo
-              ? 'text-[11px] min-w-[24px]'
-              : 'text-[10px] min-w-[22px]'
-        } ${boostColor}`}
-        title={`Live boost: ${boostState.demolished ? 'Demolished' : `${boostPct}`}`}
-      >
-        {boostState.demolished ? 'KO' : boostPct}
-      </span>
-    ) : null;
+    const boostNumEl = (
+      <HudBoostBadge
+        primaryId={p.primaryId}
+        enabled={settings.showBoost}
+        isSolo={isSolo}
+        isDuo={isDuo}
+      />
+    );
 
     return (
       <div
@@ -233,18 +285,12 @@ export function HudWings({
             </>
           )}
         </div>
-        {boostState && (
-          <div
-            className={`w-full rounded-full bg-white/12 overflow-hidden flex ${
-              isSolo ? 'h-[4px]' : 'h-[3px]'
-            } ${align === 'left' ? 'justify-end' : 'justify-start'}`}
-          >
-            <div
-              className={`h-full rounded-full transition-[width] duration-75 ease-linear ${boostBarGrad}`}
-              style={{ width: `${boostState.demolished ? 0 : boostPct}%` }}
-            />
-          </div>
-        )}
+        <HudBoostBar
+          primaryId={p.primaryId}
+          enabled={settings.showBoost}
+          isSolo={isSolo}
+          align={align}
+        />
       </div>
     );
   };
