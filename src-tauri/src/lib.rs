@@ -15,7 +15,7 @@ use mmr::{clear_cache, lookup_player_mmr_with_id, LookupOptions, PlayerMmrRecord
 use ocr::{get_status, init_engine, PaddleEngineStatus};
 use scoreboard::PlaylistKey;
 use serde_json::{json, Value};
-use session::{adjust_playlist_record, record_match_result, reset_session, SessionState};
+use session::{adjust_playlist_record, reset_session, SessionState};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use storage::{append_diag_log, read_json_file, state_file, write_json_atomic};
@@ -535,21 +535,6 @@ fn rl_get_session(app_state: State<'_, AppState>) -> SessionState {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
-}
-
-#[tauri::command]
-fn rl_record_result(
-    app_state: State<'_, AppState>,
-    playlist: PlaylistKey,
-    won: bool,
-) -> SessionState {
-    let mut sess = app_state
-        .watcher
-        .session
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let _ = record_match_result(&mut sess, playlist, won, false);
-    sess.clone()
 }
 
 #[tauri::command]
@@ -1138,7 +1123,6 @@ pub fn run() {
             rl_lookup_player,
             rl_clear_cache,
             rl_get_session,
-            rl_record_result,
             rl_adjust_record,
             rl_reset_session,
             app_open_external,

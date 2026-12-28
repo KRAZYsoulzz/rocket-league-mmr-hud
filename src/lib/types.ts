@@ -10,7 +10,7 @@ export type PlaylistKey =
   | 'casual'
   | 'unknown';
 
-export type TeamSide = 'blue' | 'orange';
+type TeamSide = 'blue' | 'orange';
 
 export interface PlaylistRating {
   key: PlaylistKey;
@@ -47,7 +47,7 @@ export interface PlayerLiveEntry {
   mmr?: PlayerMmrRecord | null;
 }
 
-export interface TeamTheme {
+interface TeamTheme {
   name: string;
   primaryColor: string;
   secondaryColor?: string | null;
@@ -78,7 +78,7 @@ export interface MonitorInfo {
   bounds: { x: number; y: number; width: number; height: number };
 }
 
-export interface HotkeyBindings {
+interface HotkeyBindings {
   toggleDeck: string;
   toggleLock: string;
   realign: string;
@@ -108,7 +108,6 @@ export interface AppSettings {
   hudOffsetY: number;
   /** Multiplier for the top-right Win/Loss session card (0.75 .. 1.80) */
   recordCardScale?: number;
-  showPeak: boolean;
   showDivision: boolean;
   showBoost: boolean;
   /** When playing Casual / Extra Modes / Tournaments, show or swap in selected competitive rating(s). */
@@ -134,7 +133,7 @@ export interface OcrStatus {
   engine: string;
 }
 
-export interface StatsApiStatus {
+interface StatsApiStatus {
   iniFound: boolean;
   enabledInIni: boolean;
   configuredPort: number;
@@ -153,7 +152,7 @@ export interface SystemTelemetryStatus {
   detectedHudScale?: number | null;
 }
 
-export interface PlaylistRecord {
+interface PlaylistRecord {
   wins: number;
   losses: number;
   streak: number;
@@ -162,7 +161,7 @@ export interface PlaylistRecord {
   mmrDelta?: number;
 }
 
-export interface MatchPlayerStats {
+interface MatchPlayerStats {
   name: string;
   primaryId?: string | null;
   platform?: string | null;

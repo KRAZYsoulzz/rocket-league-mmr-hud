@@ -66,8 +66,6 @@ export const bridge = {
     }),
   clearCache: () => invokeSafe<{ ok: boolean }>('rl_clear_cache'),
   getSession: () => invokeSafe<SessionState>('rl_get_session'),
-  recordResult: (playlist: PlaylistKey, won: boolean) =>
-    invokeSafe<SessionState>('rl_record_result', { playlist, won }),
   adjustRecord: (playlist: PlaylistKey, deltaWins: number, deltaLosses: number) =>
     invokeSafe<SessionState>('rl_adjust_record', { playlist, deltaWins, deltaLosses }),
   resetSession: () => invokeSafe<SessionState>('rl_reset_session'),

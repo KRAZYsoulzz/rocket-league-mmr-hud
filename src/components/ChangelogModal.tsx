@@ -1,14 +1,14 @@
 import { useEffect } from 'react';
 import { Sparkles, X } from 'lucide-react';
 
-export interface ChangelogRelease {
+interface ChangelogRelease {
   version: string;
   title: string;
   date: string;
   highlights: string[];
 }
 
-export const CHANGELOG_RELEASES: ChangelogRelease[] = [
+const CHANGELOG_RELEASES: ChangelogRelease[] = [
   {
     version: '0.1.22',
     title: 'Launch with Rocket League & Changelog Pop-Up',

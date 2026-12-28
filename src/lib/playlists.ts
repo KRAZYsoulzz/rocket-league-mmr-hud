@@ -1,6 +1,5 @@
 import type {
   PlayerBoostState,
-  PlayerLiveEntry,
   PlaylistKey,
   PlaylistRating,
   ScoreboardSnapshot,
@@ -8,7 +7,7 @@ import type {
   SessionState,
 } from './types';
 
-export interface PlaylistMeta {
+interface PlaylistMeta {
   key: PlaylistKey;
   label: string;
   short: string;
@@ -160,29 +159,7 @@ export function getRatingForPlaylist(
   return [...playlists].sort((a, b) => b.rating - a.rating)[0];
 }
 
-export function formatShortTier(tierName: string, divisionName?: string, includeDiv = true): string {
-  const clean = tierName
-    .replace('Supersonic Legend', 'SSL')
-    .replace('Grand Champion', 'GC')
-    .replace('Champion', 'C')
-    .replace('Diamond', 'D')
-    .replace('Platinum', 'P')
-    .replace('Gold', 'G')
-    .replace('Silver', 'S')
-    .replace('Bronze', 'B')
-    .replace('Unranked', 'UR')
-    .replace(/\bIII\b/g, '3')
-    .replace(/\bII\b/g, '2')
-    .replace(/\bI\b/g, '1')
-    .replace(/\s+/g, '');
-  if (!includeDiv || !divisionName || clean === 'SSL' || clean === 'UR') return clean;
-  const divMatch = divisionName.match(/\b(I{1,3}|IV|[1-4])\b/i);
-  if (!divMatch) return clean;
-  const num = { I: '1', II: '2', III: '3', IV: '4' }[divMatch[1].toUpperCase()] ?? divMatch[1];
-  return `${clean} d${num}`;
-}
-
-export function tierEmblemKey(tierName?: string | null): string {
+function tierEmblemKey(tierName?: string | null): string {
   const low = (tierName ?? '').trim().toLowerCase();
   if (!low || low.includes('unranked')) return 'unranked';
   if (low.includes('supersonic')) return 'supersonic-legend';
@@ -217,19 +194,6 @@ export function tierColorClass(tierName: string): string {
   if (low.includes('silver')) return 'text-slate-200 border-slate-300/30 bg-slate-400/12';
   if (low.includes('bronze')) return 'text-orange-300 border-orange-400/30 bg-orange-500/12';
   return 'text-slate-300 border-slate-600/40 bg-slate-800/50';
-}
-
-export function averageTeamMmr(
-  players: PlayerLiveEntry[],
-  team: 'blue' | 'orange',
-  playlist: PlaylistKey,
-): number | null {
-  const vals = players
-    .filter((p) => p.team === team)
-    .map((p) => getRatingForPlaylist(p.mmr?.playlists, playlist)?.rating)
-    .filter((v): v is number => typeof v === 'number');
-  if (vals.length === 0) return null;
-  return Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
 }
 
 export function winRatePercent(wins: number, losses: number): number | null {
@@ -272,7 +236,7 @@ export function sessionOverallStreak(session: SessionState): number {
   return firstWon ? count : -count;
 }
 
-export interface SquadMemberSessionStats {
+interface SquadMemberSessionStats {
   key: string;
   name: string;
   primaryId?: string | null;

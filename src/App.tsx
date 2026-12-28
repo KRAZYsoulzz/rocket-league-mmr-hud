@@ -32,7 +32,6 @@ const DEFAULT_SETTINGS: AppSettings = {
   hudOffsetX: 0,
   hudOffsetY: 0,
   recordCardScale: 1.15,
-  showPeak: true,
   showDivision: true,
   showBoost: true,
   extraModeCompDisplay: 'alongside',
