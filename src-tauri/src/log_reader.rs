@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -222,9 +223,10 @@ where
 struct LaunchLogTailer {
     path: Option<PathBuf>,
     offset: u64,
+    file_created: Option<SystemTime>,
     info: LocalLogInfo,
     seen_party_ids: HashSet<String>,
-    line_buf: String,
+    raw_buf: Vec<u8>,
     last_bytes_read: u64,
 }
 
@@ -233,9 +235,10 @@ impl LaunchLogTailer {
         Self {
             path: None,
             offset: 0,
+            file_created: None,
             info: LocalLogInfo::default(),
             seen_party_ids: HashSet::new(),
-            line_buf: String::new(),
+            raw_buf: Vec::new(),
             last_bytes_read: 0,
         }
     }
@@ -243,18 +246,20 @@ impl LaunchLogTailer {
     fn reset(&mut self) {
         self.path = None;
         self.offset = 0;
+        self.file_created = None;
         self.info = LocalLogInfo::default();
         self.seen_party_ids.clear();
-        self.line_buf.clear();
+        self.raw_buf.clear();
         self.last_bytes_read = 0;
     }
 
     fn reset_cursor_for_path(&mut self, path: PathBuf) {
         self.path = Some(path);
         self.offset = 0;
+        self.file_created = None;
         self.info = LocalLogInfo::default();
         self.seen_party_ids.clear();
-        self.line_buf.clear();
+        self.raw_buf.clear();
         self.last_bytes_read = 0;
     }
 
@@ -268,15 +273,20 @@ impl LaunchLogTailer {
             return LocalLogInfo::default();
         };
         let file_len = meta.len();
+        let file_created = meta.created().ok();
+        let rotated = match (self.file_created, file_created) {
+            (Some(prev), Some(curr)) => prev != curr,
+            _ => false,
+        };
 
-        // Fast path: file length matches our committed offset and we already parsed it.
-        if self.info.log_found && file_len == self.offset {
+        // Fast path: file length and creation time match our committed offset.
+        if self.info.log_found && !rotated && file_len == self.offset {
             self.last_bytes_read = 0;
             return self.info.clone();
         }
 
-        // File shrank (truncated/recreated on game restart): reset and re-parse from byte 0.
-        if file_len < self.offset {
+        // File shrank or was recreated (truncated/rotated on game restart): reset from byte 0.
+        if file_len < self.offset || rotated {
             self.reset_cursor_for_path(path.to_path_buf());
         }
 
@@ -285,11 +295,19 @@ impl LaunchLogTailer {
             return LocalLogInfo::default();
         };
 
-        // Guard against truncation between `fs::metadata` and `File::open`.
+        // Guard against truncation or replacement between `fs::metadata` and `File::open`.
         if let Ok(open_meta) = file.metadata() {
-            if open_meta.len() < self.offset {
+            let open_created = open_meta.created().ok();
+            let open_rotated = match (self.file_created, open_created) {
+                (Some(prev), Some(curr)) => prev != curr,
+                _ => false,
+            };
+            if open_meta.len() < self.offset || open_rotated {
                 self.reset_cursor_for_path(path.to_path_buf());
             }
+            self.file_created = open_created;
+        } else {
+            self.file_created = file_created;
         }
 
         self.info.log_found = true;
@@ -302,18 +320,19 @@ impl LaunchLogTailer {
 
         let mut bytes_read: u64 = 0;
         loop {
-            self.line_buf.clear();
-            match reader.read_line(&mut self.line_buf) {
+            self.raw_buf.clear();
+            match reader.read_until(b'\n', &mut self.raw_buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     bytes_read += n as u64;
-                    if !self.line_buf.ends_with('\n') {
+                    if !self.raw_buf.ends_with(b"\n") {
                         // Incomplete trailing line without a newline yet: do not advance
                         // `self.offset` or parse it so the next poll completes it cleanly.
                         break;
                     }
                     self.offset += n as u64;
-                    let line = self.line_buf.trim_end_matches(['\r', '\n']);
+                    let lossy = String::from_utf8_lossy(&self.raw_buf);
+                    let line = lossy.trim_end_matches(['\r', '\n']);
                     apply_launch_log_line(line, &mut self.info, &mut self.seen_party_ids);
                 }
                 Err(_) => break,
@@ -341,9 +360,24 @@ pub fn read_launch_log_at(path: &Path) -> LocalLogInfo {
     let Ok(file) = File::open(path) else {
         return LocalLogInfo::default();
     };
-    let reader = BufReader::new(file);
-    let lines = reader.lines().map_while(Result::ok);
-    parse_launch_log_lines(lines)
+    let mut reader = BufReader::new(file);
+    let mut info = LocalLogInfo {
+        log_found: true,
+        active_playlist: PlaylistKey::Unknown,
+        ..Default::default()
+    };
+    let mut seen_party_ids = HashSet::new();
+    let mut raw_buf = Vec::new();
+    while let Ok(n) = reader.read_until(b'\n', &mut raw_buf) {
+        if n == 0 {
+            break;
+        }
+        let lossy = String::from_utf8_lossy(&raw_buf);
+        let line = lossy.trim_end_matches(['\r', '\n']);
+        apply_launch_log_line(line, &mut info, &mut seen_party_ids);
+        raw_buf.clear();
+    }
+    info
 }
 
 pub fn read_current_launch_log() -> LocalLogInfo {
